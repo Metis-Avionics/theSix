@@ -1,3 +1,8 @@
+//! The `CacheTier` trait — the data plane — plus the backend taxonomy and the
+//! health record shared by every tier.
+//!
+//! Tier implementations decide nothing (see [`CacheTier`]); this module is the
+//! interface they satisfy and the reporting types the control plane reads.
 use std::time::Duration;
 
 use crate::error::CacheError;
@@ -24,14 +29,24 @@ pub enum BackendKind {
     InMemory,
     /// A working stand-in standing in for a richer tier. Not durable, not shared.
     InMemoryFallback,
+    /// The `moka` concurrent cache library (no in-tree binding).
     Moka,
+    /// Redis (or Valkey), a shared remote store — the L3 wire protocol.
     Redis,
+    /// Sled, an embedded host-local durable store (L4).
     Sled,
+    /// `RocksDB`, a host-local durable store (no in-tree binding).
     RocksDb,
+    /// PostgreSQL as a shared persisted store (no in-tree binding).
     Postgres,
+    /// Neo4j as a graph-backed store (no in-tree binding).
     Neo4j,
+    /// `HelixDB` as a graph-backed store (no in-tree binding).
     Helix,
+    /// Oxigraph, an RDF/SPARQL quad store used for the search tier (L5).
     Oxigraph,
+    /// The authoritative backing source itself (L5/L6 territory), the last
+    /// rung a miss can fall to.
     Origin,
     /// Test-only tier whose health is driven by the test.
     Test,
@@ -141,6 +156,7 @@ impl std::fmt::Display for BackendKind {
 /// as `Arc<dyn CacheTier<V>>`, and native AFIT is not dyn-compatible.
 #[async_trait::async_trait]
 pub trait CacheTier<V>: Send + Sync {
+    /// A stable, human-readable tier name for logs and telemetry.
     fn name(&self) -> String;
 
     /// What this tier is bound to. Required as of 1.0: a tier that cannot say
@@ -210,8 +226,14 @@ pub trait CacheTier<V>: Send + Sync {
         Ok(false)
     }
 
+    /// Reads a value. `Ok(None)` is a miss at this rung, not an error; the
+    /// control plane has already decided this rung is worth querying.
     async fn get(&self, key: &KeyRef<'_>) -> Result<Option<V>, CacheError>;
 
+    /// Writes a value with an optional backend-side TTL.
+    ///
+    /// Implementations should treat the TTL as the backend can honour it; the
+    /// control plane records staleness independently.
     async fn set(
         &self,
         key: &KeyRef<'_>,
@@ -219,19 +241,36 @@ pub trait CacheTier<V>: Send + Sync {
         ttl: Option<Duration>,
     ) -> Result<(), CacheError>;
 
+    /// Deletes a value. Deleting an absent key is `Ok(())` — idempotent.
     async fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError>;
 
+    /// Whether a value is present. Cheap membership check; never returns
+    /// content.
     async fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError>;
 
+    /// The tier's own view of its health, consumed by the registry and the
+    /// policy's fail-open/fail-closed decisions.
     fn health(&self) -> TierHealth;
 
+    /// Which rung in the L0-L6 topology this tier reports itself as.
+    ///
+    /// The rung number does not imply authority; that is configured and
+    /// reported separately (see [`crate::capability`]).
     fn tier_id(&self) -> TierId;
 }
 
+/// The health signals a tier reports about itself.
+///
+/// Read-only observations: the registry aggregates them and the policy reacts,
+/// but a tier never promotes or demotes itself.
 #[derive(Debug, Clone)]
 pub struct TierHealth {
+    /// Failures in a row; reset by any success. Five in a row opens the
+    /// circuit (see `is_circuit_open`).
     pub consecutive_failures: u64,
+    /// When the most recent failure was observed, for decay policies.
     pub last_failure_timestamp: Option<std::time::SystemTime>,
+    /// Score in the range `0.0..=1.0` (1.0 = fully healthy).
     pub health_score: f64,
     /// Remaining capacity signal in the range `0.0..=1.0` (1.0 = fully free).
     /// Tiers that do not track capacity leave this at the default.
@@ -250,10 +289,13 @@ impl Default for TierHealth {
 }
 
 impl TierHealth {
+    /// Whether no failure has been recorded since the last success.
     pub fn healthy(&self) -> bool {
         self.consecutive_failures == 0
     }
 
+    /// Whether consecutive failures have reached the circuit threshold (5).
+    /// An open circuit tells the ladder fall-backs to skip this rung.
     pub fn is_circuit_open(&self) -> bool {
         self.consecutive_failures >= 5
     }

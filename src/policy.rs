@@ -1,38 +1,69 @@
+//! Rung selection: the policy trait, the decision record and the ladder bound.
+//!
+//! A `CachePolicy` is the only place rung choice is made. The manager evaluates
+//! one per operation and enforces the result; the ladder bound (`LAST_CACHE_TIER`)
+//! and the authority rung are named constants here so no selection path can
+//! drift onto the authority rung.
 use std::time::Duration;
 
 use crate::entry::Generation;
 use crate::identity::IdentityContext;
 use crate::tier::TierId;
 
+/// What the manager was asked to do; policy sees this before it selects a rung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheOperation {
+    /// A plain read (miss allowed).
     Get,
+    /// A write.
     Set,
+    /// Delete the entry.
     Remove,
+    /// Drop cached copies (origin remains the truth).
     Invalidate,
+    /// Revalidate the entry from higher up, if this one is stale.
     Refresh,
+    /// Read-only presence probe.
     Exists,
+    /// Move the entry one rung toward the consumer.
     Promote,
+    /// Move the entry one rung toward capacity/durability.
     Demote,
 }
 
+/// How concurrent callers may populate one miss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopulationStrategy {
+    /// One caller owns the population; others wait for its commit.
     SingleFlight,
+    /// Concurrent callers may each run their own fetch (at the cost of
+    /// duplicated origin work).
     AllowDuplicate,
 }
 
+/// What to do when the selected rung is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailMode {
+    /// Fall through the ladder to another rung (continuity favoured).
     Open,
+    /// Return an error rather than serve from a different rung
+    /// (consistency favoured).
     Closed,
 }
 
+/// The operation under consideration, as presented to a policy.
+///
+/// Carries what the manager knows about the request and the caller's
+/// constraints; a policy may use all of it in `select`.
 #[derive(Debug)]
 pub struct CacheRequest<K, V> {
+    /// The operation requested.
     pub operation: CacheOperation,
+    /// The application key (unencoded; framing happens in the manager).
     pub key: K,
+    /// The payload for a `Set`, else `None`.
     pub value: Option<V>,
+    /// TTL requested for a `Set`, if any.
     pub ttl: Option<Duration>,
     /// Approximate size of the entry in bytes, if known (0 = unknown).
     pub entry_size: usize,
@@ -43,6 +74,7 @@ pub struct CacheRequest<K, V> {
 }
 
 impl<K, V> CacheRequest<K, V> {
+    /// A request with no value, TTL, size, cost or latency constraint.
     pub fn new(operation: CacheOperation, key: K) -> Self {
         CacheRequest {
             operation,
@@ -55,38 +87,53 @@ impl<K, V> CacheRequest<K, V> {
         }
     }
 
+    /// Attaches the payload being written.
     pub fn with_value(mut self, value: V) -> Self {
         self.value = Some(value);
         self
     }
 
+    /// Sets the requested TTL.
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
         self
     }
 
+    /// Declares the entry's approximate byte size (0 = unknown).
     pub fn with_entry_size(mut self, entry_size: usize) -> Self {
         self.entry_size = entry_size;
         self
     }
 
+    /// Declares how expensive a re-population would be; a policy uses this to
+    /// weigh demotion and eviction decisions.
     pub fn with_cost(mut self, cost: u32) -> Self {
         self.cost = cost;
         self
     }
 
+    /// Declares the caller's maximum tolerated latency, if any.
     pub fn with_latency_budget(mut self, budget: Duration) -> Self {
         self.latency_budget = Some(budget);
         self
     }
 }
 
+/// The observable state of one entry, as a policy is asked to judge it.
+///
+/// Everything here comes from the control plane snapshot plus current tier
+/// health — policy decides from facts, never from its own bookkeeping.
 #[derive(Debug)]
 pub struct CacheState {
+    /// Current control-plane state of the entry.
     pub entry_state: crate::entry::EntryState,
+    /// The entry's committed generation.
     pub generation: Generation,
+    /// The rung the entry is on, or would be on.
     pub tier: TierId,
+    /// Current health of that rung.
     pub tier_health: crate::tier::tier_trait::TierHealth,
+    /// When the entry expires, if it has a TTL anchored to instants.
     pub expiration: Option<std::time::Instant>,
 }
 
@@ -97,6 +144,7 @@ impl Default for CacheState {
 }
 
 impl CacheState {
+    /// The absent-entry state a policy sees for an unknown key.
     pub fn new() -> Self {
         CacheState {
             entry_state: crate::entry::EntryState::Absent,
@@ -123,16 +171,28 @@ impl CacheState {
     }
 }
 
+/// The policy's ruling for one request.
+///
+/// `authorized` gates the operation outright; the remaining fields pin the
+/// rung, the population strategy and the failure posture the manager must use.
 #[derive(Debug)]
 pub struct PolicyDecision {
+    /// Whether the operation may proceed at all.
     pub authorized: bool,
+    /// The rung chosen for the operation (never [`AUTHORITY_TIER`] for
+    /// ladder operations).
     pub tier: TierId,
+    /// The operation this decision applies to.
     pub operation: CacheOperation,
+    /// How concurrent populations of this entry may proceed.
     pub population: PopulationStrategy,
+    /// What to do when the chosen rung is unavailable.
     pub fail_mode: FailMode,
 }
 
 impl PolicyDecision {
+    /// An authorizing decision for `tier` with the default strategy
+    /// (single-flight, fail-open). Mostly used by tests and simple policies.
     pub fn allow(tier: TierId) -> Self {
         PolicyDecision {
             authorized: true,
@@ -143,6 +203,8 @@ impl PolicyDecision {
         }
     }
 
+    /// The refusing decision; `fail_mode` is `Closed` because a denial has no
+    /// rung the manager may fall to.
     pub fn deny() -> Self {
         PolicyDecision {
             authorized: false,
@@ -154,6 +216,9 @@ impl PolicyDecision {
     }
 }
 
+/// The crate's stock policy: explicit-ladder selection with fail-open reads,
+/// single-flight population and precedence-ordered overrides (see
+/// [`precedence`]). The README's example drives it unconfigured.
 #[derive(Debug, Clone)]
 pub struct DefaultPolicy;
 
@@ -194,12 +259,19 @@ pub const AUTHORITY_TIER: crate::tier::TierId = crate::tier::TierId::L6;
 
 /// Decision precedence, per `specs/policy.toml`. Lower number = applied first.
 pub mod precedence {
+    /// 1: an explicit request (promote/demote) wins outright.
     pub const EXPLICIT_POLICY: u8 = 1;
+    /// 2: an open circuit or a dead rung redirects the choice.
     pub const TIER_HEALTH: u8 = 2;
+    /// 3: a stale entry changes the operation before health does.
     pub const CONSISTENCY: u8 = 3;
+    /// 4: an authorization failure denies whatever health or consistency said.
     pub const AUTHZ_DENY: u8 = 4;
+    /// 5: a tight latency budget biases toward the consumer-local rungs.
     pub const LATENCY: u8 = 5;
+    /// 6: a capacity/size signal biases rung placement.
     pub const CAPACITY: u8 = 6;
+    /// 7: the base tier `DefaultPolicy::base_tier` computed before overrides.
     pub const DEFAULT_TIER: u8 = 7;
 }
 
@@ -318,7 +390,16 @@ impl<K, V> CachePolicy<K, V> for StrictPolicy {
     }
 }
 
+/// The rung-selection authority.
+///
+/// Implement this to give the manager your own placement, authorization and
+/// failure posture. It is called synchronously on every operation — `select`
+/// must be cheap and never block; it also does not see payload bytes, only
+/// request shape and state.
 pub trait CachePolicy<K, V>: Send + Sync {
+    /// Chooses the rung and posture for `request` given `state` and `identity`.
+    /// The manager enforces the returned decision; it never second-guesses
+    /// `authorized`.
     fn select(
         &self,
         request: &CacheRequest<K, V>,

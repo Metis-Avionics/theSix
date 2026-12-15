@@ -1,3 +1,9 @@
+//! The public face of the crate: `CacheManager`.
+//!
+//! The manager enforces authentication, delegates rung choice to a
+//! [`crate::policy::CachePolicy`], coordinates through [`crate::control`] and
+//! delegates storage to [`crate::tier`]s. Every public operation records an
+//! [`crate::telemetry::OperationRecord`]; none of them expose a backend type.
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -261,6 +267,13 @@ const fn attempt_unreachable() -> bool {
     true
 }
 
+/// The orchestrating facade over policy, control plane and tiers.
+///
+/// Consumers construct one per process (share `Cachelito`, `TierRegistry` and
+/// the tier vec) and call the typed operations. The manager owns no values
+/// itself — it selects rungs through `P`, keeps state in `cachelito`, and
+/// stores payloads in the tiers; the pool is held so tier lifetimes stay tied
+/// to one allocation contract.
 pub struct CacheManager<K, V, P> {
     policy: P,
     cachelito: std::sync::Arc<Cachelito>,
@@ -326,6 +339,9 @@ where
     V: Clone + Send + Sync + 'static,
     P: CachePolicy<K, V>,
 {
+    /// Builds a manager with the default per-wait timeout of five seconds.
+    ///
+    /// See [`Self::with_timeout`] for the argument semantics.
     pub fn new(
         policy: P,
         cachelito: Cachelito,
@@ -343,6 +359,8 @@ where
         )
     }
 
+    /// Builds a manager with an explicit `wait_timeout` — how long a reader
+    /// waits on a single-flight population before reporting `Timeout`.
     pub fn with_timeout(
         policy: P,
         cachelito: Cachelito,
@@ -745,6 +763,8 @@ where
         report
     }
 
+    /// Shared handle to the control plane, for the governor and tests that
+    /// need to observe or steer entry state directly.
     pub fn cachelito(&self) -> &Cachelito {
         self.cachelito.as_ref()
     }
@@ -888,6 +908,13 @@ where
         }
     }
 
+    /// Reads the current value for `key`, if one is readable.
+    ///
+    /// `Ok(None)` is a miss — the key is absent everywhere readable. An
+    /// authorized read first consults the control plane (so a `Prepared` write
+    /// reads as a miss), then walks the rung this entry is on and any rung the
+    /// policy allows it to fall to. Health bookkeeping and a telemetry record
+    /// are written for the operation.
     pub async fn get(&self, key: &K, ctx: &CacheContext) -> Result<Option<V>, CacheError> {
         let started = std::time::Instant::now();
         let mut buf = [0u8; MAX_KEY_SIZE];
@@ -1030,6 +1057,13 @@ where
         }
     }
 
+    /// Read-through: return the cached value, or run `fetch` to populate it.
+    ///
+    /// Population is single-flight under the policy's population strategy: one
+    /// caller owns the entry while the fetch runs, and the rest wait on the
+    /// commit (up to the manager's `wait_timeout`) rather than stampeding the
+    /// origin. A fetch that fails leaves the entry `Failed` and returns
+    /// `PopulationFailed`; a waiter that times out returns `Timeout`.
     pub async fn get_or_fetch<F, Fut>(
         &self,
         key: &K,
@@ -1139,6 +1173,13 @@ where
         Err(CacheError::Timeout)
     }
 
+    /// Writes `value` for `key` with the context's TTL, through the
+    /// two-phase commit: prepare, write the selected rung, commit.
+    ///
+    /// A failed or timed-out write is resolved per `CacheError` semantics — a
+    /// definite failure stores nothing, an indeterminate one (`WriteIndeterminate`)
+    /// invalidates the key before the intent is released, because the rung may
+    /// have accepted bytes nobody authorised.
     pub async fn set(&self, key: &K, value: V, ctx: &CacheContext) -> Result<(), CacheError> {
         Self::check_auth(ctx)?;
 
@@ -1453,6 +1494,10 @@ where
         false
     }
 
+    /// Drops the entry from every cache rung it may be on (never the
+    /// authority) and releases its control-plane state. The next read is a
+    /// miss and a population. Best-effort per rung; the control-plane release
+    /// is what guarantees the entry cannot be served again.
     pub async fn invalidate(&self, key: &K, ctx: &CacheContext) -> Result<(), CacheError> {
         Self::check_auth(ctx)?;
         let request = Self::request_for(CacheOperation::Invalidate, key, ctx);
@@ -1526,6 +1571,8 @@ where
         self.invalidate(key, ctx).await
     }
 
+    /// Removes the key from all cache rungs and releases entry state, like
+    /// [`Self::invalidate`], as an explicit delete (idempotent).
     pub async fn remove(&self, key: &K, ctx: &CacheContext) -> Result<(), CacheError> {
         Self::check_auth(ctx)?;
         let request = Self::request_for(CacheOperation::Remove, key, ctx);
@@ -1549,6 +1596,8 @@ where
         Ok(())
     }
 
+    /// Whether the key currently holds a readable entry. Peek-only: takes no
+    /// population ownership and touches no tier.
     pub async fn exists(&self, key: &K, ctx: &CacheContext) -> Result<bool, CacheError> {
         Self::check_auth(ctx)?;
         let request = Self::request_for(CacheOperation::Exists, key, ctx);
@@ -1695,6 +1744,11 @@ where
             .map(|l| l.value)
     }
 
+    /// Moves a ready entry one rung up the ladder (toward the consumer).
+    ///
+    /// A no-op that returns `Ok(())` when the key is absent, or sits on the
+    /// authority or at the ladder floor; otherwise a prepared move with the
+    /// same crash semantics as `set`.
     pub async fn promote(&self, key: &K, ctx: &CacheContext) -> Result<(), CacheError> {
         Self::check_auth(ctx)?;
         let request = Self::request_for(CacheOperation::Promote, key, ctx);
@@ -1722,6 +1776,8 @@ where
             .await
     }
 
+    /// Moves a ready entry one rung down the ladder (toward capacity/durability).
+    /// Same bounds and crash semantics as [`Self::promote`], mirrored.
     pub async fn demote(&self, key: &K, ctx: &CacheContext) -> Result<(), CacheError> {
         Self::check_auth(ctx)?;
         let request = Self::request_for(CacheOperation::Demote, key, ctx);

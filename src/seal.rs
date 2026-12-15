@@ -131,6 +131,8 @@ pub struct CachelitoSealSource {
 }
 
 impl CachelitoSealSource {
+    /// Reads generations from the process's own control plane; the usual
+    /// source for a manager that seals its own entries.
     #[must_use]
     pub fn new(cachelito: Arc<Cachelito>) -> Self {
         Self { cachelito }

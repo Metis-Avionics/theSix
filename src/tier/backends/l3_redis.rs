@@ -14,6 +14,11 @@ use crate::tier::TierId;
 use crate::tier::backends::ByteValue;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
+/// The L3 rung backed by a real Redis server, for the `redis` feature.
+///
+/// Values travel through the [`ByteValue`]
+/// codec (expiry + digest + payload bytes) and one connection is guarded by a
+/// mutex; see the module docs for the semantics.
 pub struct L3RedisBackend<V> {
     conn: Mutex<redis::Connection>,
     health: Mutex<TierHealth>,

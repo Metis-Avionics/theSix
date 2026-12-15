@@ -1,14 +1,17 @@
+//! The L1 rung: process-local secondary in-memory tier for capacity.
 use crate::integrity::IntegrityCheck;
 use crate::tier::TierId;
 use crate::tier::sharded_stub::ShardedTierStub;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
+/// The L1 rung implementation, backed by [`ShardedTierStub`].
 #[derive(Debug)]
 pub struct L1Stub<V> {
     inner: ShardedTierStub<V>,
 }
 
 impl<V> L1Stub<V> {
+    /// Builds an L1 rung with the stub's default shard count.
     pub fn new() -> Self {
         L1Stub {
             inner: ShardedTierStub::new(),

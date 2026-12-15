@@ -976,6 +976,7 @@ macro_rules! declare_cases {
             async fn $case_name() $body
         )*
 
+        $(#[$outer])*
         $vis fn $covered_name() -> &'static [&'static str] {
             &[$(stringify!($case_name)),*]
         }

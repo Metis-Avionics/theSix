@@ -100,6 +100,8 @@ impl GovernorMode {
 /// a data-plane queue.
 #[derive(Debug, Clone)]
 pub struct GovernorSettings {
+    /// Manual: the plan is computed and reported but never executed.
+    /// `FullyAutonomous`: the spawned task executes its own plan.
     pub mode: GovernorMode,
     /// Interval for the spawned task ([`GovernorMode::FullyAutonomous`]).
     /// Clamped to at least one millisecond; a zero interval is a busy loop.
@@ -139,7 +141,9 @@ impl Default for GovernorSettings {
 /// governor retaining any knowledge a report does not say.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GovernorPlan {
+    /// Whether the tick wants the recovery sweep to run.
     pub recovery_sweep: bool,
+    /// Whether the tick wants the expiry sweep to run.
     pub expire_sweep: bool,
     /// Rungs whose continuity is degraded or worse, bounded by the rebind budget.
     pub rebind: Vec<TierId>,
@@ -163,6 +167,7 @@ pub enum Skip {
 /// What one tick did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GovernorReport {
+    /// The plan that led to this report (what was decided, before execution).
     pub plan: GovernorPlan,
     /// Intents the recovery sweep actually resolved.
     pub recovered_intents: usize,
@@ -170,11 +175,17 @@ pub struct GovernorReport {
     pub needs_reconciliation: usize,
     /// Expired entries the expiry sweep demoted to `Stale`.
     pub expired_demoted: usize,
+    /// Rungs the rebinder actually rebuilt.
     pub rebinds_done: usize,
+    /// Rung rebinds that failed and stayed failed.
     pub rebind_failures: usize,
+    /// Whether rebinds were attempted while no rebinder was wired.
     pub rebinding_not_configured: bool,
+    /// Entries moved one rung toward the consumer.
     pub promoted: usize,
+    /// Entries moved one rung toward capacity/durability.
     pub demoted: usize,
+    /// Promote/demote legs that failed mid-move.
     pub move_failures: usize,
 }
 
@@ -195,6 +206,9 @@ where
     V: Clone + Send + Sync + 'static,
     P: CachePolicy<K, V>,
 {
+    /// A governor over `manager` with the given settings. Census, heat and a
+    /// rebinder remain unwired until their builder methods are called, and the
+    /// plan reports the corresponding `Skip` for every leg that needs one.
     #[must_use]
     pub fn new(manager: Arc<CacheManager<K, V, P>>, settings: GovernorSettings) -> Self {
         Governor {

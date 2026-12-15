@@ -36,6 +36,10 @@ const PREFIX_LEN: usize = 24;
 const EXPIRY_LEN: usize = 8;
 const DIGEST_LEN: usize = 16;
 
+/// The L4 rung backed by sled (feature `sled`), host-local and durable.
+///
+/// Records use the same byte layout as redis (expiry, digest, payload) so the
+/// codec stays one thing; see the module docs for the trade-offs.
 pub struct L4SledBackend<V> {
     tree: sled::Tree,
     health: Mutex<TierHealth>,

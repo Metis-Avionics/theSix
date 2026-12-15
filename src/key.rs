@@ -1,3 +1,10 @@
+//! Key encoding and tenant framing.
+//!
+//! Stored keys are not raw application bytes: identity tenants are framed in
+//! front of them, so the same application key under two tenants can never
+//! resolve to the same entry. This module owns the frame, the size budget and
+//! the `Key` trait a caller implements to offer its own key types.
+
 use std::hash::Hash;
 
 use crate::error::CacheError;
@@ -48,6 +55,11 @@ pub fn frame_tenant_key(tenant: &str, key: &[u8], buf: &mut [u8]) -> Result<usiz
     Ok(needed)
 }
 
+/// A borrowed, already-encoded cache key.
+///
+/// The data plane works over encoded key bytes, never over `K`, so tier
+/// implementations receive this reference. `Deref`-less by design: equality
+/// and hashing are by content.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyRef<'a>(pub &'a [u8]);
 
@@ -77,8 +89,19 @@ impl<'a> From<&'a Vec<u8>> for KeyRef<'a> {
     }
 }
 
+/// A key type the manager can encode for the data plane.
+///
+/// Implement this for your own key types; `String`, `&str`, `Vec<u8>` and byte
+/// slices have blanket or inherent impls already. Encoding returns an error
+/// rather than truncating — a truncated key would be a different key.
 pub trait Key: Hash + Eq + Clone + Send + Sync + std::fmt::Debug {
+    /// Encodes the key into `buf`, returning the number of bytes written.
+    ///
+    /// Errors if `buf` is too small; the manager allocates using
+    /// [`Key::encoded_len`], so a correct implementation will not hit this.
     fn encode(&self, buf: &mut [u8]) -> Result<usize, CacheError>;
+
+    /// The encoded length, so the manager can size the encode buffer once.
     fn encoded_len(&self) -> usize;
 }
 

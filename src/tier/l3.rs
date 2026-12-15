@@ -1,3 +1,5 @@
+//! The L3 rung: the distributed tier. In-tree builds bind the Redis/Valkey
+//! backend (`redis` feature); without it, the rung stays an in-memory fallback.
 use crate::error::CacheError;
 use crate::integrity::IntegrityCheck;
 use crate::key::KeyRef;

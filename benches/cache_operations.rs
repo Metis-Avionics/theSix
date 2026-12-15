@@ -1,4 +1,5 @@
-#![allow(unused_imports)]
+//! Benchmarks for the ladder's core operations (criterion harness).
+#![allow(unused_imports, missing_docs)] // criterion_group! generates a public fn with no doc surface
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::sync::Arc;
 

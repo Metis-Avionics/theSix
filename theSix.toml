@@ -790,7 +790,8 @@ description = "Warnings are errors, across every workspace member. Without `--wo
 name = "doc"
 kind = "cargo"
 args = ["doc", "--no-deps", "--all-features"]
-description = "Documentation must build; a broken intra-doc link is a broken promise to a consumer."
+env = { RUSTDOCFLAGS = "-D warnings" }
+description = "Documentation must build, and build clean: a broken intra-doc link or a rustdoc warning is a broken promise to a consumer. Warn-as-error via RUSTDOCFLAGS, all features, because docs.rs renders the all-features build (see [package.metadata.docs.rs]); the pqc and seal modules are part of the published documentation, not a hidden one."
 
 [[verification.gate]]
 name = "unit"

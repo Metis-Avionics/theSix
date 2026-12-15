@@ -1,3 +1,7 @@
+//! A test tier driven by the test: toggly health, recorded failure counts.
+//!
+//! Exposed publicly because the testkit and the invariant suites build tiers
+//! out of band; production code has no reason to depend on it.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +12,7 @@ use crate::tier::TierId;
 use crate::tier::fixed_tier_stub::FixedTierStub;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
+/// A controllable tier for fault and capability tests.
 #[derive(Debug)]
 pub struct TestTier<V> {
     healthy: Arc<AtomicBool>,
@@ -30,6 +35,8 @@ impl<V> TestTier<V> {
         }
     }
 
+    /// Forces the tier's reported health; down-tiers it so tests can watch the
+    /// circuit and fallback logic react.
     pub fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::SeqCst);
     }

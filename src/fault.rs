@@ -18,9 +18,13 @@
 /// Which tier operation a fault applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpKind {
+    /// The tier read path.
     Get,
+    /// The tier write path.
     Set,
+    /// The tier delete path.
     Remove,
+    /// The tier membership path.
     Contains,
 }
 
@@ -210,6 +214,7 @@ impl DeterministicRng {
         }
     }
 
+    /// The next 64 pseudo-random bits; the sequence is fixed by the seed.
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
         x ^= x >> 12;
@@ -229,7 +234,9 @@ impl DeterministicRng {
 /// One armed fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArmedFault {
+    /// Which operation this fault applies to.
     pub op: OpKind,
+    /// What kind of misbehaviour to exhibit.
     pub class: FaultClass,
     /// For `Latency`: how long to stall. For `FailureAfterN`: how many
     /// operations succeed before the fault starts firing.
@@ -250,6 +257,7 @@ pub struct FaultPlan {
 }
 
 impl FaultPlan {
+    /// An empty script; a tier driven by it behaves normally.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -339,16 +347,19 @@ impl FaultPlan {
         self.queue.insert(0, fault);
     }
 
+    /// The plan's seed, printed with the plan so a failure can be replayed.
     #[must_use]
     pub fn seed(&self) -> u64 {
         self.seed
     }
 
+    /// How many faults are still armed.
     #[must_use]
     pub fn len(&self) -> usize {
         self.queue.len()
     }
 
+    /// Whether the schedule has run its course.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
@@ -374,11 +385,13 @@ pub struct FaultLedger {
 }
 
 impl FaultLedger {
+    /// An all-zero ledger.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Counts one activation of `class`, by the tier that exhibited it.
     pub fn record(&self, class: FaultClass) {
         let idx = Self::index(class);
         self.counts[idx].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -396,6 +409,8 @@ impl FaultLedger {
         self.ops.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Counts one observed operation, so a test can prove the tier was
+    /// actually exercised at all during the fault window.
     pub fn observe_op(&self) {
         self.ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }

@@ -1,3 +1,10 @@
+//! `Cachelito`, the pre-allocated sharded slot map that *is* the control plane.
+//!
+//! It holds entry state, generations, population ownership and commit intents,
+//! and stores **no payloads**: intents are key hash + rung + generation + kind,
+//! so a crash cannot leak a value through it. Every critical section is a
+//! scoped shard-lock inside a synchronous method returning an owned snapshot,
+//! so no guard can be held across an `.await`.
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Notify;
@@ -12,14 +19,24 @@ use crate::tier::tier_trait::TierHealth;
 const DEFAULT_SHARD_COUNT: usize = 16;
 const DEFAULT_CAPACITY_PER_SHARD: usize = 1024;
 
+/// The atomic storage encoding of [`crate::entry::EntryState`].
+///
+/// Same states, one byte each, so a `ControlEntry` can compare-and-swap its
+/// state with plain atomics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EntryStateAtomic {
+    /// Nothing committed.
     Absent = 0,
+    /// A value is committed and readable.
     Ready = 1,
+    /// Committed but past its TTL.
     Stale = 2,
+    /// A population is running and an owner holds it.
     InFlight = 3,
+    /// The last population failed terminally.
     Failed = 4,
+    /// A write reached `prepare`; reads of this state are misses.
     Prepared = 5,
 }
 
@@ -64,6 +81,10 @@ impl From<EntryStateAtomic> for EntryState {
     }
 }
 
+/// One slot in a shard: the atomic bookkeeping for exactly one key.
+///
+/// Every field is an atomic or frozen-after-init, so an entry can be mutated
+/// under a short shard lock and cheaply re-read from an owned snapshot.
 #[derive(Debug)]
 pub struct ControlEntry {
     state: std::sync::atomic::AtomicU8,
@@ -108,6 +129,7 @@ pub struct ControlEntry {
 }
 
 impl ControlEntry {
+    /// A fresh, empty entry at `address` (state `Absent`, generation 0).
     pub fn new(address: KeyAddress) -> Self {
         ControlEntry {
             state: std::sync::atomic::AtomicU8::new(EntryStateAtomic::Absent as u8),
@@ -128,11 +150,13 @@ impl ControlEntry {
         }
     }
 
+    /// The entry's current state (`Absent` if the raw byte is corrupt).
     pub fn state(&self) -> EntryState {
         let raw = self.state.load(std::sync::atomic::Ordering::Acquire);
         EntryState::from(EntryStateAtomic::try_from(raw).unwrap_or(EntryStateAtomic::Absent))
     }
 
+    /// Replaces the entry state; waiters are *not* woken by this alone.
     pub fn set_state(&self, new_state: EntryState) {
         self.state.store(
             EntryStateAtomic::from(new_state) as u8,
@@ -140,15 +164,19 @@ impl ControlEntry {
         );
     }
 
+    /// The current committed generation.
     pub fn generation(&self) -> Generation {
         Generation::new(self.generation.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// Overwrites the generation. Only for recovery/sweep code paths that
+    /// know the full history; normal writes advance with `commit`/`increment`.
     pub fn set_generation(&self, generation: Generation) {
         self.generation
             .store(generation.0, std::sync::atomic::Ordering::Release);
     }
 
+    /// Advances and returns the new generation (used by invalidate/release).
     pub fn increment_generation(&self) -> Generation {
         let prev = self
             .generation
@@ -156,21 +184,25 @@ impl ControlEntry {
         Generation::new(prev + 1)
     }
 
+    /// The rung the entry is reported on (L0 if the stored byte is corrupt).
     pub fn tier(&self) -> TierId {
         TierId::from_usize(self.tier.load(std::sync::atomic::Ordering::Acquire) as usize)
             .unwrap_or(TierId::L0)
     }
 
+    /// Sets the rung the entry is on.
     pub fn set_tier(&self, tier: TierId) {
         self.tier
             .store(tier.as_usize() as u8, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether some caller currently owns this entry's population.
     pub fn is_population_owner(&self) -> bool {
         self.population_owner
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Claims or releases population ownership.
     pub fn set_population_owner(&self, owner: bool) {
         self.population_owner
             .store(owner, std::sync::atomic::Ordering::Release);
@@ -202,6 +234,7 @@ impl ControlEntry {
         }
     }
 
+    /// When this entry was last populated/committed; `None` before the first.
     pub fn population_timestamp(&self) -> Option<Instant> {
         let ts = self
             .population_timestamp
@@ -209,6 +242,7 @@ impl ControlEntry {
         Self::nanos_to_instant(ts)
     }
 
+    /// Updates the population timestamp (`None` clears it, e.g. on release).
     pub fn set_population_timestamp(&self, ts: Option<Instant>) {
         let nanos = ts.map_or(0, Self::instant_to_nanos);
         self.population_timestamp
@@ -234,10 +268,13 @@ impl ControlEntry {
         self.notify.notify_waiters();
     }
 
+    /// A clone of the entry's wakeup handle, so a waiter can be notified by
+    /// code that no longer holds the snapshot's shard.
     pub fn notify_clone(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
 
+    /// The entry's identity-plus-placement address. Frozen at creation.
     pub fn address(&self) -> KeyAddress {
         self.address
     }
@@ -253,6 +290,7 @@ impl ControlEntry {
         )
     }
 
+    /// Records the pre-intent state so `abort` can restore it.
     pub fn set_intent_prev_state(&self, state: EntryState) {
         self.intent_prev_state.store(
             EntryStateAtomic::from(state) as u8,
@@ -276,6 +314,7 @@ impl ControlEntry {
             .store(intent.started_nanos, std::sync::atomic::Ordering::Release);
     }
 
+    /// The outstanding commit intent, if any, reconstructed from its parts.
     pub fn intent(&self) -> Option<CommitIntent> {
         if !self
             .intent_present
@@ -300,6 +339,7 @@ impl ControlEntry {
         })
     }
 
+    /// Drops the outstanding intent, releasing the slot for new writes.
     pub fn clear_intent(&self) {
         self.intent_present
             .store(false, std::sync::atomic::Ordering::Release);
@@ -320,6 +360,7 @@ impl ControlEntry {
             .store(nanos, std::sync::atomic::Ordering::Release);
     }
 
+    /// The TTL armed on this entry, if any.
     pub fn ttl(&self) -> Option<std::time::Duration> {
         let nanos = self
             .expiration_nanos
@@ -416,12 +457,21 @@ impl PlaneStats {
     }
 }
 
+/// An owned copy of one entry's control-plane state.
+///
+/// Returned by `acquire`/`peek` so callers never hold a shard guard — this is
+/// the type that makes "no lock across an await" structural.
 #[derive(Debug, Clone)]
 pub struct ControlSnapshot {
+    /// State at snapshot time.
     pub state: EntryState,
+    /// Generation at snapshot time.
     pub generation: Generation,
+    /// Rung the entry is on.
     pub tier: TierId,
+    /// Whether the snapshot holder sees an outstanding population claim.
     pub population_owner: bool,
+    /// Last population/commit time, if any.
     pub population_timestamp: Option<Instant>,
     /// Time-to-live armed on this entry, if any.
     pub ttl: Option<std::time::Duration>,
@@ -432,6 +482,7 @@ pub struct ControlSnapshot {
     /// An outstanding commit intent, if any. Present only while the entry is
     /// `Prepared`.
     pub intent: Option<CommitIntent>,
+    /// Wake handle for callers waiting on this entry's state change.
     pub notify: Arc<Notify>,
 }
 
@@ -511,6 +562,10 @@ impl Shard {
     }
 }
 
+/// The control plane: a fixed set of pre-allocated shards of slots.
+///
+/// Construct once, share by `Arc`. Payload-free; fixed memory; all methods
+/// synchronous and panic-free (poisoned shard locks are surfaced as errors).
 #[derive(Debug)]
 pub struct Cachelito {
     shards: Vec<std::sync::Mutex<Shard>>,
@@ -525,10 +580,13 @@ pub struct Cachelito {
 }
 
 impl Cachelito {
+    /// A control plane with the default shard count (16 x 1024 slots).
     pub fn new() -> Self {
         Self::with_shards(DEFAULT_SHARD_COUNT)
     }
 
+    /// A control plane with an explicit shard count (clamped to >= 1;
+    /// capacity per shard is fixed at construction).
     pub fn with_shards(shard_count: usize) -> Self {
         // Rule 2/5: a zero shard count would cause modulo-by-zero in shard_for;
         // clamp to at least one shard (invalid configuration made safe).
@@ -587,6 +645,13 @@ impl Cachelito {
         }
     }
 
+    /// Attempts to claim `key` for a population on `tier`.
+    ///
+    /// Claimable states (`Absent`/`Failed`/`Stale`) transition to `InFlight`
+    /// with the caller as owner; `Ready`/`Stale` with an existing value return
+    /// the committed snapshot; a concurrent population returns the current
+    /// state so the caller can wait on it. Creating a slot for a never-written
+    /// key is allowed and pre-allocated by shard capacity.
     pub fn acquire(&self, key: &[u8], tier: TierId) -> Result<ControlSnapshot, CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -692,6 +757,12 @@ impl Cachelito {
         }
     }
 
+    /// Commits a population: the two-phase commit's second phase.
+    ///
+    /// Succeeds only if the entry's current generation is *exactly*
+    /// `expected_generation` (a stale or ahead-of commit is refused), then
+    /// flips the entry to `Ready`, records the rung, arms the TTL and wakes
+    /// all waiters. This exactness is the race-loser protection.
     pub fn publish(
         &self,
         key: &[u8],
@@ -723,6 +794,8 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Marks a population terminally failed with the stock
+    /// `PopulationFailed` error; see `fail_with_error`.
     pub fn fail(&self, key: &[u8]) -> Result<(), CacheError> {
         self.fail_with_error(key, CacheError::PopulationFailed)
     }
@@ -747,6 +820,8 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Gives up a claim without publishing: generation advances, ownership
+    /// and TTL clear, waiters wake. The entry becomes reclaimable.
     pub fn release(&self, key: &[u8]) -> Result<(), CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -768,6 +843,8 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Drops the entry back to `Absent` (generation advance, TTL cleared, and
+    /// waiters wake). The control-plane half of a cache invalidation.
     pub fn invalidate(&self, key: &[u8]) -> Result<(), CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -789,10 +866,14 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Control-plane placeholder: entries are stateless bookkeeping, so
+    /// health is always the default record. Kept for symmetry with the data
+    /// plane's trait, not because the control plane tracks a circuit.
     pub fn health(&self, _key: &[u8]) -> Result<TierHealth, CacheError> {
         Ok(TierHealth::default())
     }
 
+    /// Rewrites an entry's generation (governor/recovery use).
     pub fn set_generation(&self, key: &[u8], generation: Generation) -> Result<(), CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -806,6 +887,7 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Re-points an entry at a rung (rebinding/moves use this).
     pub fn set_tier(&self, key: &[u8], tier: TierId) -> Result<(), CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -819,6 +901,7 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Forces an entry's state and wakes waiters (recovery sweeps use this).
     pub fn set_state(&self, key: &[u8], state: EntryState) -> Result<(), CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -833,6 +916,8 @@ impl Cachelito {
         Ok(())
     }
 
+    /// Accepted but ignored: health lives in the `TierRegistry`, not here.
+    /// Kept for API symmetry with the tier trait the manager orchestrates.
     pub fn update_tier_health(&self, _key: &[u8], _health: TierHealth) -> Result<(), CacheError> {
         Ok(())
     }
@@ -900,6 +985,7 @@ impl Cachelito {
         }
     }
 
+    /// The entry's current generation, or 0 for an unknown/poisoned key.
     pub fn key_generation(&self, key: &[u8]) -> Generation {
         let address = self.address_of(key);
         let shard = &self.shards[self.shard_for(address)];
@@ -911,6 +997,8 @@ impl Cachelito {
         }
     }
 
+    /// Advances the entry's generation (invalidation by resource owner) and
+    /// wakes waiters; returns the new generation.
     pub fn bump_generation(&self, key: &[u8]) -> Result<Generation, CacheError> {
         let address = self.address_of(key);
         let shard_idx = self.shard_for(address);
@@ -994,6 +1082,11 @@ impl Cachelito {
         Ok(true)
     }
 
+    /// Admits a tier's eviction candidate under the shard lock, advancing the
+    /// generation so any in-flight commit for the old generation is refused.
+    /// `false` means the entry is not admissible (absent, not `Ready`, held by
+    /// a population, or carrying an intent) and the tier must nominate
+    /// someone else.
     pub fn reserve_eviction(
         &self,
         address: crate::integrity::KeyAddress,

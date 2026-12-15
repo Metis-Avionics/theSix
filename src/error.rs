@@ -1,14 +1,28 @@
+//! The single error type for every manager operation.
+//!
+//! `CacheError` is deliberately `Copy` and `#[non_exhaustive]`: Copy because
+//! errors carry no payload (key and value material is never in an error
+//! message), `#[non_exhaustive]` so a consumer has to handle future conditions.
+
 use thiserror::Error;
 
+/// What a cache operation concluded with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CacheError {
+    /// The request carried no usable identity (`CacheContext::anonymous` where
+    /// an authenticated principal is required).
     #[error("unauthenticated")]
     Unauthenticated,
 
+    /// Identity was usable but the policy refused the operation for it (wrong
+    /// tenant, insufficient role).
     #[error("unauthorized")]
     Unauthorized,
 
+    /// A rung was referenced or selected but cannot be reached: not compiled
+    /// in, bound but down, or never implemented. The capability API exists so
+    /// a caller can distinguish those three ahead of time.
     #[error("tier unavailable")]
     TierUnavailable,
 
@@ -28,21 +42,35 @@ pub enum CacheError {
     #[error("write outcome indeterminate")]
     WriteIndeterminate,
 
+    /// The policy explicitly refused the operation (not auth, not capacity --
+    /// policy's own decision, e.g. fail-closed on a degraded rung).
     #[error("policy denied")]
     PolicyDenied,
 
+    /// A positive answer is required by the operation (`get`, `exists`) and the
+    /// key was absent. Distinguishing "absent" as an error keeps `Result`
+    /// uniform across the manager's API; callers use `Miss` to branch.
     #[error("cache miss")]
     Miss,
 
+    /// The fetch a population ran on this key's behalf failed; the entry is
+    /// left `Failed` and the next reader may retry the population.
     #[error("population failed")]
     PopulationFailed,
 
+    /// The operation exceeded its configured time budget (see
+    /// `CacheManager::with_timeout`).
     #[error("timeout")]
     Timeout,
 
+    /// The operation was cancelled before it could conclude; the intent was
+    /// released and generation advanced rather than restored over an unknown
+    /// rung state.
     #[error("cancelled")]
     Cancelled,
 
+    /// A write or commit referenced a generation that is no longer the entry's
+    /// current one; the caller reads fresh state and may re-prepare.
     #[error("stale generation")]
     StaleGeneration,
 
@@ -62,9 +90,13 @@ pub enum CacheError {
     #[error("write contended")]
     WriteContended,
 
+    /// Stored bytes could not be decoded by the backend codec. Distinct from
+    /// [`CacheError::Corrupted`]: this means "undecodable", not "wrong bytes".
     #[error("serialization failed")]
     SerializationFailed,
 
+    /// A configuration value was rejected at construction or validation time,
+    /// before any rung was contacted.
     #[error("configuration error")]
     ConfigurationError,
     /// A fixed-capacity tier is full.

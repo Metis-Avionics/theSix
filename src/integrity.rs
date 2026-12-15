@@ -57,11 +57,13 @@ impl ContentDigest {
         Self(u128::from(fnv1a(bytes, FNV_OFFSET_A)) << 64 | u128::from(fnv1a(bytes, FNV_OFFSET_B)))
     }
 
+    /// The raw 128-bit digest value.
     #[must_use]
     pub const fn value(self) -> u128 {
         self.0
     }
 
+    /// Whether the digest is the zero value (used as a "no digest" sentinel).
     #[must_use]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
@@ -85,6 +87,8 @@ impl std::fmt::Display for ContentDigest {
 /// read reports `Corrupted` and refuses to serve. That is the safe direction —
 /// refusing beats returning a value that may be the wrong one.
 pub trait IntegrityCheck {
+    /// The digest of exactly the bytes this value will be stored as; stored
+    /// alongside the value and re-verified on read.
     fn content_digest(&self) -> ContentDigest;
 }
 
@@ -160,6 +164,7 @@ impl ContentDigest {
 pub struct KeyFingerprint(u128);
 
 impl KeyFingerprint {
+    /// Derives the key identity from the framed key bytes (length-mixed).
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
         // Mix the length in, so two keys whose contents collide cannot also
@@ -171,6 +176,7 @@ impl KeyFingerprint {
         v
     }
 
+    /// The raw 128-bit fingerprint value.
     #[must_use]
     pub const fn value(self) -> u128 {
         self.0
@@ -251,10 +257,15 @@ pub enum Placement {
     /// Any two keys sharing `prefix` collide; everything else is distinct.
     /// Produces a *specific* collision pair on demand, which is what a
     /// cross-key-aliasing test needs.
-    CollidingPair { prefix: &'static [u8] },
+    CollidingPair {
+        /// Every key starting with these bytes collides; everything else stays
+        /// distinct, so a test can build a *specific* controlled collision.
+        prefix: &'static [u8],
+    },
 }
 
 impl Placement {
+    /// Computes `bytes`' slot hash under this placement strategy.
     #[must_use]
     pub fn hash(self, bytes: &[u8]) -> u64 {
         match self {

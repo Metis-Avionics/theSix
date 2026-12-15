@@ -1,3 +1,5 @@
+//! The L4 rung: host-local durable storage. In-tree builds bind sled
+//! (`sled` feature); without it, the rung stays an in-memory fallback.
 use crate::error::CacheError;
 use crate::integrity::IntegrityCheck;
 use crate::key::KeyRef;

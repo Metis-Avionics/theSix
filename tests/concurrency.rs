@@ -1,3 +1,5 @@
+//! Adversarial concurrency: forced interleavings and await-safety.
+
 #![allow(unused_imports)]
 mod common;
 

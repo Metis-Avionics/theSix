@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## Unreleased — documentation
+
+### Changed
+
+- **`missing_docs = "warn"` across the workspace, with every warning cleared.**
+  The docs.rs page is what a consumer lives with; a public item was without a
+  doc comment was a promise that reader could not check. Every module in `src/`
+  now opens with an inner doc comment and every `pub` item — enums, variants,
+  struct fields, traits, methods, constants — carries an honest `///`, testkit
+  included. Test and bench targets document themselves too, and
+  `declare_cases!` no longer drops the doc comments callers attach to the
+  generated coverage function (it captured `$outer` metas and discarded them).
+- **The `doc` gate is strict: it runs with `RUSTDOCFLAGS="-D warnings"`.**
+  Declared as gate `env` in `theSix.toml` and executed by the runner, so a
+  broken intra-doc link fails the battery rather than rotting the published
+  page. The gate description records why: docs.rs renders the all-features
+  build.
+- **docs.rs posture decided and recorded**: `[package.metadata.docs.rs]
+  all-features = true`. The all-features rustdoc build passes with `-D
+  warnings` locally, and every optional dependency (`ml-kem`, `ml-dsa`,
+  `redis`, `sled`, `oxigraph` without its default feature, `dotenvy`) is pure
+  Rust, so the `pqc` and `seal` modules — the contract's default posture —
+  render publicly on docs.rs.
+
 ## 0.6.1 — seal every tier
 
 ### Added

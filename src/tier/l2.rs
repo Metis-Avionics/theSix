@@ -1,14 +1,18 @@
+//! The L2 rung: the second process-local in-memory tier, beneath the
+//! distributed L3.
 use crate::integrity::IntegrityCheck;
 use crate::tier::TierId;
 use crate::tier::sharded_stub::ShardedTierStub;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
+/// The L2 rung implementation, backed by [`ShardedTierStub`].
 #[derive(Debug)]
 pub struct L2Stub<V> {
     inner: ShardedTierStub<V>,
 }
 
 impl<V> L2Stub<V> {
+    /// Builds an L2 rung with the stub's default shard count.
     pub fn new() -> Self {
         L2Stub {
             inner: ShardedTierStub::new(),

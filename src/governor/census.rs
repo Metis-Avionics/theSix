@@ -32,6 +32,8 @@ const MANAGER_KEY_BUDGET: usize = 256;
 /// One movable key, with its derived identity.
 #[derive(Debug, Clone)]
 pub struct CensusKey<K> {
+    /// The application key as the caller supplied it, so the governor can
+    /// re-issue moves through the manager's typed API.
     pub key: K,
     /// The tenant-framed bytes every manager operation encodes this key into.
     pub framed: Vec<u8>,

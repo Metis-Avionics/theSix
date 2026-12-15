@@ -129,6 +129,7 @@ impl<V> ShardedTierStub<V> {
         &self.shards[h & self.mask]
     }
 
+    /// Reads a key's value from its shard (`Ok(None)` on miss).
     pub fn get(&self, key: &KeyRef<'_>) -> Result<Option<V>, CacheError>
     where
         V: Clone + IntegrityCheck,
@@ -136,6 +137,8 @@ impl<V> ShardedTierStub<V> {
         self.shard_for(key).lock().map_err(poisoned)?.get(key)
     }
 
+    /// Writes a key's value into its shard; full shards report
+    /// `CapacityExhausted`.
     pub fn set(
         &self,
         key: &KeyRef<'_>,
@@ -151,10 +154,12 @@ impl<V> ShardedTierStub<V> {
             .set(key, value, ttl)
     }
 
+    /// Deletes a key from its shard (idempotent).
     pub fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError> {
         self.shard_for(key).lock().map_err(poisoned)?.remove(key)
     }
 
+    /// Whether a live slot exists for the key, checked within its shard.
     pub fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError> {
         self.shard_for(key).lock().map_err(poisoned)?.contains(key)
     }

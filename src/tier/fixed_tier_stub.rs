@@ -1,3 +1,5 @@
+//! A fixed-capacity in-memory tier body with integrity-checked slots.
+
 use crate::error::CacheError;
 use crate::integrity::{ContentDigest, IntegrityCheck, KeyAddress, KeyFingerprint, Placement};
 use crate::key::KeyRef;
@@ -206,6 +208,8 @@ impl<V> FixedTierStub<V> {
         None
     }
 
+    /// Reads a value, verifying its digest before serving. A mismatch returns
+    /// `Corrupted` rather than the damaged bytes.
     pub fn get(&self, key: &KeyRef<'_>) -> Result<Option<V>, CacheError>
     where
         V: Clone + IntegrityCheck,
@@ -231,6 +235,9 @@ impl<V> FixedTierStub<V> {
         Ok(Some(value.clone()))
     }
 
+    /// Writes a value and its digest into a free slot. A full table returns
+    /// `CapacityExhausted` rather than evicting; eviction is an explicit,
+    /// control-plane-driven act.
     pub fn set(
         &mut self,
         key: &KeyRef<'_>,
@@ -274,6 +281,7 @@ impl<V> FixedTierStub<V> {
         }
     }
 
+    /// Deletes the entry at `key`; absent keys succeed (idempotent).
     pub fn remove(&mut self, key: &KeyRef<'_>) -> Result<(), CacheError> {
         let placement = self.placement_of(key);
         let fingerprint = Self::fingerprint_of(key);
@@ -286,6 +294,7 @@ impl<V> FixedTierStub<V> {
         Ok(())
     }
 
+    /// Whether a live slot exists for `key`, without reading any value.
     pub fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError> {
         let placement = self.placement_of(key);
         let fingerprint = Self::fingerprint_of(key);

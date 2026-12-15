@@ -1,14 +1,20 @@
+//! The L0 rung: process-local, request-facing, volatile in-memory tier.
+//!
+//! A sharded in-memory stub reporting `BackendKind::InMemory`; the rung
+//! topology and its position are the only differences between the L0-L2 stubs.
 use crate::integrity::IntegrityCheck;
 use crate::tier::TierId;
 use crate::tier::sharded_stub::ShardedTierStub;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
+/// The L0 rung implementation, backed by [`ShardedTierStub`].
 #[derive(Debug)]
 pub struct L0Stub<V> {
     inner: ShardedTierStub<V>,
 }
 
 impl<V> L0Stub<V> {
+    /// Builds an L0 rung with the stub's default shard count.
     pub fn new() -> Self {
         L0Stub {
             inner: ShardedTierStub::new(),

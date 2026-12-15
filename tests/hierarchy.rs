@@ -1,3 +1,5 @@
+//! Hierarchy: the ladder topology, rung ordering and authority exclusions.
+
 #![allow(unused_imports)]
 mod common;
 

@@ -27,3 +27,6 @@ thesix = { path = "..", features = ["faults"] }
 # proof cannot live in a crate that cannot name the macro. Acyclic: testkit depends
 # on thesix, and xtask already does.
 testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

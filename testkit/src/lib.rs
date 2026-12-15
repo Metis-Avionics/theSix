@@ -107,12 +107,14 @@ pub fn default_tiers<V: Clone + Send + Sync + 'static + thesix::IntegrityCheck>(
     ]
 }
 
+/// A manager over the stub ladder with the default 5s population wait.
 pub fn make_manager<V: Clone + Send + Sync + 'static + thesix::IntegrityCheck>(
     policy: DefaultPolicy,
 ) -> Arc<CacheManager<String, V, DefaultPolicy>> {
     make_manager_with_timeout(policy, Duration::from_secs(5))
 }
 
+/// A manager over the stub ladder with an explicit population wait.
 pub fn make_manager_with_timeout<V: Clone + Send + Sync + 'static + thesix::IntegrityCheck>(
     policy: DefaultPolicy,
     timeout: Duration,
@@ -223,13 +225,18 @@ pub type RecordedLadder<V> = (Vec<Arc<dyn CacheTier<V>>>, Vec<Arc<Tally>>);
 /// the absolute counts and the ratio that makes the claim non-vacuous.
 #[derive(Debug, Default)]
 pub struct Tally {
+    /// Read operations observed.
     pub reads: AtomicU64,
+    /// Write operations observed.
     pub writes: AtomicU64,
+    /// Remove operations observed.
     pub removes: AtomicU64,
+    /// Membership probes observed.
     pub contains: AtomicU64,
 }
 
 impl Tally {
+    /// Every counter, summed.
     pub fn total(&self) -> u64 {
         self.reads.load(Ordering::SeqCst)
             + self.writes.load(Ordering::SeqCst)
@@ -254,6 +261,7 @@ pub struct StatedTier<V> {
 }
 
 impl<V> StatedTier<V> {
+    /// Wraps `inner` so `capability()` reports the given state.
     pub fn wrap(inner: Arc<dyn CacheTier<V>>, state: thesix::OperationalState) -> Arc<Self> {
         Arc::new(Self { inner, state })
     }
@@ -308,6 +316,7 @@ pub struct RecordingTier<V> {
 }
 
 impl<V> RecordingTier<V> {
+    /// Wraps `inner` with a fresh, empty tally.
     pub fn wrap(inner: Arc<dyn CacheTier<V>>) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -315,6 +324,7 @@ impl<V> RecordingTier<V> {
         })
     }
 
+    /// The tally this tier's operations land in.
     #[must_use]
     pub fn tally(&self) -> Arc<Tally> {
         Arc::clone(&self.tally)
@@ -387,6 +397,7 @@ pub struct HangingTier {
 }
 
 impl HangingTier {
+    /// Wraps `inner`; the first tier operation blocks on an infinite gate.
     pub fn wrap(inner: Arc<dyn CacheTier<String>>) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -490,6 +501,8 @@ impl<V> FaultyTier<V> {
         })
     }
 
+    /// Drives a deterministic `FaultPlan` through the wrapped tier and counts
+    /// activations in its own ledger.
     pub fn with_plan(inner: Arc<dyn CacheTier<V>>, plan: FaultPlan) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -845,6 +858,8 @@ pub struct ThiefTier {
 }
 
 impl ThiefTier {
+    /// The tier that, when its next write runs, itself calls `set` for `key`
+    /// on the attached manager — re-entry while the manager is mid-flight.
     #[must_use]
     pub fn wrap(inner: Arc<dyn CacheTier<String>>, key: &str) -> Arc<Self> {
         Arc::new(Self {
@@ -855,9 +870,11 @@ impl ThiefTier {
             steals: std::sync::atomic::AtomicU64::new(0),
         })
     }
+    /// Supplies the manager the tier re-enters once a write starts.
     pub fn attach(&self, m: &Arc<CacheManager<String, String, DefaultPolicy>>) {
         let _ = self.mgr.set(Arc::downgrade(m));
     }
+    /// How many re-entrant writes the thief landed.
     #[must_use]
     pub fn steals(&self) -> u64 {
         self.steals.load(std::sync::atomic::Ordering::SeqCst)
@@ -909,6 +926,8 @@ impl CacheTier<String> for ThiefTier {
     }
 }
 
+/// A tier that returns a value for a key it never stored — the standing-in
+/// adversary the capability-honesty tests need to catch.
 pub struct MisreportingTier {
     inner: Arc<dyn CacheTier<String>>,
     misreport_next: AtomicBool,
@@ -916,6 +935,7 @@ pub struct MisreportingTier {
 }
 
 impl MisreportingTier {
+    /// Wraps `inner`; arm the misreport through the tier's own controls.
     #[must_use]
     pub fn wrap(inner: Arc<dyn CacheTier<String>>) -> Arc<Self> {
         Arc::new(Self {

@@ -45,6 +45,7 @@ pub enum ContinuityState {
 }
 
 impl ContinuityState {
+    /// Every state, for report-table iteration.
     pub const ALL: [ContinuityState; 5] = [
         Self::Healthy,
         Self::Degraded,
@@ -53,6 +54,7 @@ impl ContinuityState {
         Self::Reconciling,
     ];
 
+    /// The contract spelling of the state.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -197,19 +199,25 @@ pub struct RecoveryReport {
 /// `recovery_failure_must_be_observable` is a contract clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryOutcome {
+    /// Recovery resolved the intent by aborting it (the write direction).
     Aborted {
+        /// The kind of intent that was aborted.
         kind: IntentKind,
     },
+    /// Recovery completed the intended write (a durable move).
     Completed {
+        /// The kind of intent that was completed.
         kind: IntentKind,
     },
     /// Recovery could not resolve this intent; it is still outstanding.
     Failed {
+        /// The kind of intent that could not be resolved.
         kind: IntentKind,
     },
 }
 
 impl RecoveryOutcome {
+    /// Which kind of intent this outcome describes.
     #[must_use]
     pub const fn kind(self) -> IntentKind {
         match self {
@@ -217,6 +225,7 @@ impl RecoveryOutcome {
         }
     }
 
+    /// Whether recovery resolved the intent at all (`Failed` is the only no).
     #[must_use]
     pub const fn is_success(self) -> bool {
         !matches!(self, Self::Failed { .. })
@@ -232,10 +241,14 @@ impl RecoveryOutcome {
 /// A point-in-time view of every rung's continuity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuityReport {
+    /// One state per rung the sweep observed; rungs it had nothing to say
+    /// about are absent.
     pub states: BTreeMap<TierId, ContinuityState>,
 }
 
 impl ContinuityReport {
+    /// A rung's state, defaulting to `Unavailable` when the sweep recorded
+    /// nothing for it.
     #[must_use]
     pub fn state(&self, tier: TierId) -> ContinuityState {
         self.states

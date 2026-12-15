@@ -97,31 +97,37 @@ impl CapabilityFlags {
         Self::SEALED,
     ];
 
+    /// The raw bitmask, for serialization or tests.
     #[must_use]
     pub const fn bits(self) -> u16 {
         self.0
     }
 
+    /// Whether every flag in `other` is set here.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
+    /// Whether at least one flag is shared with `other`.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
+    /// Whether no flag is set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// Both sets of flags.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         CapabilityFlags(self.0 | other.0)
     }
 
+    /// These flags with `other`'s flags removed.
     #[must_use]
     pub const fn without(self, other: Self) -> Self {
         CapabilityFlags(self.0 & !other.0)
@@ -201,6 +207,7 @@ pub enum OperationalState {
 }
 
 impl OperationalState {
+    /// Every state, for capability-table iteration.
     pub const ALL: [OperationalState; 6] = [
         Self::Unbound,
         Self::Unavailable,
@@ -210,6 +217,7 @@ impl OperationalState {
         Self::Reconciling,
     ];
 
+    /// The contract spelling of the state.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -254,8 +262,10 @@ pub enum DurabilityClass {
 }
 
 impl DurabilityClass {
+    /// Every class, for capability-table iteration.
     pub const ALL: [DurabilityClass; 3] = [Self::Volatile, Self::Delegated, Self::Verified];
 
+    /// The contract spelling of the class.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -304,6 +314,8 @@ impl TierCapability {
         }
     }
 
+    /// A capability report from the constituent parts; tier implementations
+    /// build this in `CacheTier::capability`.
     #[must_use]
     pub const fn new(
         backend: BackendKind,

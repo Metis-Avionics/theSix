@@ -45,6 +45,25 @@ categories = [
     "asynchronous"
 ]
 
+# docs.rs posture, decided 2026-12-15: the all-features rustdoc build (with
+# `-D warnings`) passes locally, and every optional dependency is pure Rust --
+# ml-kem/ml-dsa (pqc) especially, since the contract's `[pqc]` section claims the
+# FIPS modules as the default posture. The sealed record plane and the pqc
+# module therefore document publicly on docs.rs; there is no feature the docs
+# build needs that a stock toolchain cannot compile.
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+# The published crate is documents.rs for the consumer: `docs.rs` renders what a
+# downstream reader actually sees, and a public item without a doc comment is a
+# promise that reader cannot check. Warn rather than deny so the sweep stays
+# verifiable without hiding items that are deliberately internal behind `allow`.
+missing_docs = "warn"
+
 [dependencies]
 tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
 thiserror = "2"

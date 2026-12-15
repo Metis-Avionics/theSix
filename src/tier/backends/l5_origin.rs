@@ -22,6 +22,8 @@ pub type OriginFetcher = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, CacheError> + 
 pub type OriginWriter =
     dyn Fn(&[u8], &[u8], Option<Duration>) -> Result<(), CacheError> + Send + Sync;
 
+/// The L5 origin rung: caller-supplied fetch/write closures standing in for
+/// the authoritative source, so a miss can always fall through to truth.
 pub struct L5OriginBackend<V> {
     fetcher: Box<OriginFetcher>,
     writer: Option<Box<OriginWriter>>,

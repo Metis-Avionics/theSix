@@ -1,3 +1,6 @@
+//! Control-plane record types: generations, entry states, commit intents and
+//! tokens — the payload-free structures a commit needs to be resumable after a
+//! crash, and the small types the state store in [`crate::control`] holds.
 use std::time::Duration;
 
 /// Monotonic version of an entry's committed value.
@@ -11,6 +14,10 @@ use std::time::Duration;
 pub struct Generation(pub u64);
 
 impl Generation {
+    /// Wraps a raw counter value into a generation.
+    ///
+    /// Prefer deriving one from `Cachelito`; a caller-managed counter has no
+    /// shared ordering with the control plane.
     #[must_use]
     pub fn new(value: u64) -> Self {
         Generation(value)
@@ -85,6 +92,7 @@ pub enum IntentKind {
 }
 
 impl IntentKind {
+    /// Wire/record encoding of the intent kind (1 = write, 2 = move).
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
@@ -93,6 +101,8 @@ impl IntentKind {
         }
     }
 
+    /// Decodes an intent kind recorded by [`IntentKind::as_u8`]; `None` for any
+    /// other byte, because decoding is part of the trust boundary.
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -114,8 +124,14 @@ impl IntentKind {
 /// corruption the contract forbids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitIntent {
+    /// Whether recovery resolves this as an abortable write or a move needing
+    /// external reconciliation; see [`IntentKind`].
     pub kind: IntentKind,
+    /// The rung the write targeted, as its index, so a record survives without
+    /// referencing the full [`crate::tier::TierId`] machinery.
     pub target_tier: TierIdLite,
+    /// The generation the write was prepared for, so a late recovery cannot
+    /// commit over what has since been replaced.
     pub generation: Generation,
     /// Nanoseconds since the process clock anchor, for the recovery sweep.
     pub started_nanos: u64,
@@ -127,6 +143,8 @@ pub struct CommitIntent {
 pub struct TierIdLite(pub u8);
 
 impl TierIdLite {
+    /// Wraps a rung index. Only rungs the manager actually selected end up in
+    /// intents, so no validity check happens beyond the caller's honesty.
     #[must_use]
     pub const fn new(index: u8) -> Self {
         Self(index)
@@ -147,26 +165,44 @@ pub struct CommitToken {
     /// hash that also chose its slot — so a control-plane collision could not be
     /// told apart from a placement collision.
     pub address: crate::integrity::KeyAddress,
+    /// The generation the prepare happened at; a mismatch with the entry's
+    /// current generation rejects the commit (`expired_by`).
     pub generation: Generation,
+    /// Which direction recovery takes if this write never completes.
     pub kind: IntentKind,
+    /// The rung the intent targeted, mirroring [`CommitIntent::target_tier`].
     pub target_tier: TierIdLite,
 }
 
 impl CommitToken {
+    /// Whether the prepared generation is no longer the entry's current one.
+    ///
+    /// `true` means the commit must be rejected: two racing writers cannot both
+    /// hold the same generation, so one of them has to lose the race here.
     #[must_use]
     pub const fn expired_by(&self, current: Generation) -> bool {
         current.0 != self.generation.0
     }
 }
 
+/// One committed cache record as the data plane stores and returns it.
+///
+/// Carries the value, the generation it was committed at, and the TTL the
+/// commit recorded. Read paths consume it after the control plane has validated
+/// state and generation, so it makes no claims of its own about freshness.
 #[derive(Debug)]
 pub struct CacheEntry<V> {
+    /// The stored value itself.
     pub value: V,
+    /// The generation at commit time, used for staleness checks.
     pub generation: Generation,
+    /// Relative TTL recorded at commit time; `None` for an unexpiring entry.
     pub expiration: Option<Duration>,
 }
 
 impl<V> CacheEntry<V> {
+    /// Builds an entry; used by write paths that have already committed in the
+    /// control plane.
     pub fn new(value: V, generation: Generation, expiration: Option<Duration>) -> Self {
         CacheEntry {
             value,

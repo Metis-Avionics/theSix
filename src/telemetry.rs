@@ -40,6 +40,7 @@ pub struct KeyIdentity {
 }
 
 impl KeyIdentity {
+    /// Derives the identity from raw key bytes (length-clamped).
     #[must_use]
     pub fn of(key: &[u8]) -> Self {
         Self {
@@ -48,6 +49,7 @@ impl KeyIdentity {
         }
     }
 
+    /// The 64-bit digest that stands in for the key in every record.
     #[must_use]
     pub const fn digest(self) -> u64 {
         self.digest
@@ -90,19 +92,30 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 /// What kind of operation a record describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
+    /// A plain read.
     Get,
+    /// A read-through fetch (may populate).
     GetOrFetch,
+    /// A write.
     Set,
+    /// A cache invalidation.
     Invalidate,
+    /// An explicit delete.
     Remove,
+    /// A read-only presence probe.
     Exists,
+    /// A revalidation against the next rung up.
     Refresh,
+    /// A one-rung promotion move.
     Promote,
+    /// A one-rung demotion move.
     Demote,
+    /// A recovery-sweep resolution step.
     Recover,
 }
 
 impl Operation {
+    /// The `snake_case` name used in records and logs.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -123,18 +136,24 @@ impl Operation {
 /// Why an operation ended the way it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
+    /// A value was produced from a rung.
     Served,
+    /// The key was absent where it was expected.
     Miss,
+    /// The fetch produced and committed a value.
     Populated,
     /// Served from a lower rung than the one that was asked for.
     FellBack,
     /// Rejected before touching data, by authn or authz.
     Denied,
+    /// The operation failed terminally.
     Failed,
+    /// The operation was cancelled before concluding.
     Cancelled,
 }
 
 impl Outcome {
+    /// The `snake_case` name used in records and logs.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -148,6 +167,8 @@ impl Outcome {
         }
     }
 
+    /// The outcome class for a manager error: auth errors are `Denied`, a miss
+    /// stays `Miss`, cancellation stays itself, everything else is `Failed`.
     #[must_use]
     pub const fn from_error(e: CacheError) -> Self {
         match e {
@@ -208,6 +229,7 @@ impl OperationRecord {
         }
     }
 
+    /// Stamps the elapsed latency and the final outcome; call at completion.
     #[must_use]
     pub fn finish(mut self, started: std::time::Instant, outcome: Outcome) -> Self {
         self.latency = started.elapsed();
@@ -215,36 +237,42 @@ impl OperationRecord {
         self
     }
 
+    /// Names the rung the value was read from.
     #[must_use]
     pub fn with_source(mut self, tier: TierId) -> Self {
         self.source_tier = Some(tier);
         self
     }
 
+    /// Names the rung a value was written to.
     #[must_use]
     pub fn with_destination(mut self, tier: TierId) -> Self {
         self.destination_tier = Some(tier);
         self
     }
 
+    /// Names what the answering rung is bound to.
     #[must_use]
     pub fn with_backend(mut self, backend: BackendKind) -> Self {
         self.backend = Some(backend);
         self
     }
 
+    /// Carries the entry generation the operation observed or produced.
     #[must_use]
     pub fn with_generation(mut self, generation: Generation) -> Self {
         self.generation = Some(generation);
         self
     }
 
+    /// Marks whether the value came from a fallback rung.
     #[must_use]
     pub fn with_fallback(mut self, fallback: bool) -> Self {
         self.fallback = fallback;
         self
     }
 
+    /// Records the terminal error class and derives the outcome from it.
     #[must_use]
     pub fn with_failure(mut self, e: CacheError) -> Self {
         self.failure_class = Some(e);
@@ -252,6 +280,7 @@ impl OperationRecord {
         self
     }
 
+    /// Carries the continuity state a recovery pass left the entry in.
     #[must_use]
     pub fn with_recovery_state(mut self, state: crate::continuity::ContinuityState) -> Self {
         self.recovery_state = Some(state);
@@ -286,6 +315,7 @@ impl std::fmt::Display for OperationRecord {
 /// operation. A sink that panics or returns an error would make observability a
 /// correctness hazard, which is the opposite of what it is for.
 pub trait TelemetrySink: Send + Sync {
+    /// Accepts one completed record. Must not block or fail.
     fn record(&self, record: &OperationRecord);
 }
 
@@ -307,6 +337,7 @@ pub struct RingTelemetry {
 }
 
 impl RingTelemetry {
+    /// A ring keeping the last `cap` records (clamped to at least 1).
     #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
@@ -334,10 +365,12 @@ impl RingTelemetry {
         self.records().into_iter().filter(|r| r.key == id).collect()
     }
 
+    /// How many records are currently retained.
     pub fn len(&self) -> usize {
         self.buf.lock().map_or(0, |b| b.len())
     }
 
+    /// Whether the ring holds nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -374,11 +407,17 @@ impl TelemetrySink for RingTelemetry {
 /// The latency measures the contract's `[hpa.performance]` requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LatencyPercentiles {
+    /// How many samples the percentiles were computed over.
     pub count: usize,
+    /// 50th percentile (microseconds).
     pub p50: u64,
+    /// 95th percentile (microseconds).
     pub p95: u64,
+    /// 99th percentile (microseconds).
     pub p99: u64,
+    /// 99.9th percentile (microseconds).
     pub p99_9: u64,
+    /// The slowest sample (microseconds).
     pub max: u64,
 }
 

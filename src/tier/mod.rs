@@ -1,10 +1,27 @@
+//! The rung taxonomy and the tier registry.
+//!
+//! [`TierId`] names the L0-L6 topology; [`TierRegistry`] tracks the health of
+//! each rung so the policy and the ladder walk can react to failures. Which rung
+//! actually caches vs. authorities is decided by [`TierId::is_cache_rung`], not
+//! by convention.
+/// The seven-rung topology, L0 (hottest, local) through L6 (authority).
+///
+/// Position encodes locality and latency posture, not truth: the `L` number
+/// never implies a durability class or an authority role, which are reported
+/// separately through [`crate::capability`] and configured explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TierId {
+    /// Process-local, sub-microsecond read latency, no sharing.
     L0,
+    /// Process-local capacity tier; still volatile, still local.
     L1,
+    /// A second local structure (e.g. a sharded map with its own bound).
     L2,
+    /// Distributed shared tier (Redis/Valkey wire protocol).
     L3,
+    /// Host-local durable tier (embedded storage).
     L4,
+    /// Long-term searchable / shared tier (RDF store, origin).
     L5,
     /// Authority. Not a cache rung: it is never blind-written and never
     /// invalidated. Writes reach it through the owning repository, which then
@@ -25,6 +42,7 @@ impl TierId {
         TierId::L6,
     ];
 
+    /// The rung's index in [`TierId::ALL`], for array addressing.
     pub const fn as_usize(&self) -> usize {
         match self {
             TierId::L0 => 0,
@@ -37,6 +55,7 @@ impl TierId {
         }
     }
 
+    /// Inverse of [`Self::as_usize`]: `None` for any index beyond `L6`.
     pub const fn from_usize(idx: usize) -> Option<Self> {
         match idx {
             0 => Some(TierId::L0),
@@ -126,6 +145,8 @@ pub const LAST_CACHE_RUNG_INDEX: usize = 5;
 /// Index of the authority rung.
 pub const AUTHORITY_RUNG_INDEX: usize = 6;
 
+/// Health bookkeeping for the fixed rung set: a slot per [`TierId`] with a
+/// failure counter, circuit state and score, updated by data-plane outcomes.
 #[derive(Debug)]
 pub struct TierRegistry {
     tiers: Vec<TierId>,
@@ -133,6 +154,7 @@ pub struct TierRegistry {
 }
 
 impl TierRegistry {
+    /// One health slot per rung in [`TierId::ALL`], all starting healthy.
     pub fn new() -> Self {
         // Fixed tier set; no fallible operation, so no unwrap is needed.
         let tiers: Vec<TierId> = vec![
@@ -152,18 +174,24 @@ impl TierRegistry {
         TierRegistry { tiers, health }
     }
 
+    /// Every rung the registry tracks, in ladder order.
     pub fn all(&self) -> &[TierId] {
         &self.tiers
     }
 
+    /// How many rungs the registry tracks (always `TierId::ALL.len()`).
     pub fn len(&self) -> usize {
         self.tiers.len()
     }
 
+    /// Whether the registry tracks no rungs; `false` by construction, kept for
+    /// the clippy len-without-is-empty rule.
     pub fn is_empty(&self) -> bool {
         self.tiers.is_empty()
     }
 
+    /// A snapshot of a rung's recorded health. An unknown rung (or a poisoned
+    /// lock) reads as the default-healthy record rather than panicking.
     pub fn tier_health(&self, tier: TierId) -> TierHealth {
         self.health[tier.as_usize()]
             .read()
@@ -190,12 +218,17 @@ impl TierRegistry {
         }
     }
 
+    /// Whether a rung's consecutive-failure count has tripped the circuit.
+    /// An unreachable or poisoned record is treated as open, so fallbacks are
+    /// conservative.
     pub fn is_circuit_open(&self, tier: TierId) -> bool {
         self.health[tier.as_usize()]
             .read()
             .map_or(true, |h| h.is_circuit_open())
     }
 
+    /// The first rung other than `exclude` whose circuit is not open, walked in
+    /// ladder order, for fail-open fallbacks. `None` if every other rung is open.
     pub fn try_fallback_tier(&self, exclude: TierId) -> Option<TierId> {
         for &tier in &self.tiers {
             if tier == exclude {

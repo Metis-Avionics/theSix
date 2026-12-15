@@ -93,11 +93,13 @@ impl EnvSource for ProcessEnv {
 pub struct MapEnv(std::collections::BTreeMap<String, String>);
 
 impl MapEnv {
+    /// An empty mapping.
     #[must_use]
     pub fn new() -> Self {
         MapEnv(std::collections::BTreeMap::new())
     }
 
+    /// Adds one `name -> value` binding to the mapping.
     #[must_use]
     pub fn with(mut self, name: &str, value: &str) -> Self {
         self.0.insert(name.to_string(), value.to_string());
@@ -184,20 +186,29 @@ pub enum L3Binding {
     /// No redis-shaped URL was configured. L3 is the in-memory stub, and no
     /// rebinder was produced: there is nothing to reconnect to.
     NotConfigured,
-    /// A real backend connected. The URL is the normalised one.
-    Redis { url: String, valkey: bool },
+    /// A real backend connected.
+    Redis {
+        /// The normalised connection URL (redis:// scheme).
+        url: String,
+        /// Whether the URL named valkey rather than redis.
+        valkey: bool,
+    },
     /// A URL was configured but redis is not serving this process: either the
     /// feature is not compiled in or the server refused the connection. L3 runs
     /// its stub, and — with the feature present — a rebinder exists so
     /// autonomy can put the real backend in when it comes back.
     RedisDegradedToMemory {
+        /// The URL that was configured, kept for the rebinder to use later.
         url: String,
+        /// Whether the URL named valkey rather than redis.
         valkey: bool,
+        /// Why the backend could not be used, without repeating the URL.
         reason: String,
     },
 }
 
 /// What one ladder assembly produced.
+/// The tier set a bootstrap assembly produced, plus what autonomy may touch.
 pub struct Ladder<V> {
     /// The six cache rungs, in ladder order, ready for `CacheManager::new`.
     /// The authority rung is deliberately absent: wiring authority is a
@@ -208,12 +219,14 @@ pub struct Ladder<V> {
     pub hot_rungs: Vec<Arc<HotRungTier<V>>>,
     /// When present, autonomy may rebuild the failed rungs this names.
     pub rebinder: Option<crate::governor::Rebinder<V>>,
+    /// Which rungs detected what, so the caller can report the assembly.
     pub report: BindingReport,
 }
 
 /// The binding outcome, per rung.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BindingReport {
+    /// How L3 bound, or `None` when the env source named nothing L3-shaped.
     pub l3: Option<L3Binding>,
 }
 

@@ -1,3 +1,5 @@
+//! Policy selection, precedence and the ladder bound.
+
 #![allow(unused_imports)]
 mod common;
 

@@ -1,3 +1,5 @@
+//! The L5 rung: the long-lived shared/search tier, capped by the ladder bound
+//! ([`crate::policy::LAST_CACHE_TIER`]) so the authority above it is unselectable.
 use crate::error::CacheError;
 use crate::integrity::IntegrityCheck;
 use crate::key::KeyRef;

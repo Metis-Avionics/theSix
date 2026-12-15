@@ -1,3 +1,5 @@
+//! End-to-end manager behaviour over the stub ladder.
+
 #![allow(unused_imports, dead_code, unused_variables)]
 mod common;
 
