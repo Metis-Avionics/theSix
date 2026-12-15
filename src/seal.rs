@@ -1,5 +1,5 @@
 //! The seal plane: how [`SignedEntry`] / [`SealedEntry`] ride through
-//! [`CacheManager`] and **every** tier, including the local memory rungs.
+//! [`crate::CacheManager`] and **every** tier, including the local memory rungs.
 //!
 //! # What sealing means here (the integration decision, recorded)
 //!
