@@ -1,5 +1,58 @@
 # CHANGELOG
 
+## 0.6.1 — seal every tier
+
+### Added
+
+- **The record plane (`src/seal.rs`)** — `SignedEntry`/`SealedEntry` now travel
+  through `CacheManager` and **every** tier, local memory rungs included. A
+  sealed manager's rungs are `SealedTier` adapters over record tiers whose
+  stored type is the signed record; on every write the adapter signs payload +
+  framed key + **generation** + tenant with the manager's keyring (exactly the
+  `SignedEntry::sign` schema), and on every read it verifies the signature,
+  re-checks the binding fields, and refuses a record that does not verify with
+  a loud `CacheError::Corrupted` — never a silent serve, never a silent drop.
+- `CacheManager::with_seal` — the keyring handle at construction, with a live
+  generation source installed over the manager's own control plane, so records
+  are signed at the generation they commit under. `confidentiality: true`
+  additionally wraps every payload in an ML-KEM + AES-256-GCM `SealedEntry`
+  beneath the outer signature (encryption at rest, `pqc` default-on).
+- **Staleness semantics (decision recorded in `src/seal.rs` docs)**: a sealed
+  record is servable only while the control plane's generation for its key
+  still equals the generation it was signed under. Every generation advance —
+  `bump_generation`, invalidation, eviction reservation, an unclean `abort` —
+  therefore poisons the existing records for that key, and the next read
+  reports `Corrupted` instead of serving. The manager re-checks the generation
+  after every tier read (the second half of verify-before-serve; the rung
+  adapter ran the first half at decode), and the fail-open fallback scan
+  refuses to skip a record that failed verification.
+- **The loud opt-out**: `SealPolicy::Off { reason }` is the only unsealed
+  posture and it always names why; the plain constructors report a fixed
+  reason through `CacheManager::seal_policy()`, and sealed rungs stamp
+  `CapabilityFlags::SEALED` on the capability report. There is no setting that
+  quietly leaves sealing off.
+- `SignedEntry::verify` now checks the ML-DSA signature *before* the payload
+  digest consistency, implementing `[pqc.signed_entry].verify_before_integrity_check`
+  literally; the typed rejection is unchanged.
+- New `pqc` test layer (`tests/pqc.rs`), registered in `[testing.layers]`, the
+  gate list and the CI matrix — the primitive invariants that previously ran
+  under no gate now run everywhere the suite does.
+- Sealed state-machine loom models (write window vs. generation bump, service
+  gating), a sealed soak round-trip at volume, and criterion benches measuring
+  the sealed-vs-plain operation cost.
+
+### Changed
+
+- The three `cia.integrity_pqc` waivers — `silent_generation_conflict`,
+  `silent_stale_data_acceptance`, `corrupt_data_promoted` — are **discharged**:
+  removed from `[[verification.invariant_waiver]]` and bound to proving tests
+  (`tests/pqc.rs::a_generation_bump_rejects_the_sealed_entry_loudly`,
+  `tests/pqc.rs::a_stale_sealed_value_is_never_served`,
+  `tests/pqc.rs::a_corrupted_record_is_never_promoted`) that declare their
+  clauses via `testkit::proves!`. The integration shape is recorded as
+  `[pqc.integration]` in `theSix.toml`. The proof count moved with the waiver
+  count: 3 waived → 0 waived, every declared clause bound.
+
 ## 0.5.0 — autonomy governor
 
 ### Added
