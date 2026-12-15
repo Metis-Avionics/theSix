@@ -882,6 +882,47 @@ pub const INVARIANT_PROOFS: &[(&str, &str)] = &[
         "hpa.required",
         "tests/contract/invariant.rs::every_semantic_section_is_marked_required",
     ),
+    (
+        "cia.confidentiality_pqc.ml_kem_sealed",
+        "tests/pqc.rs::ml_kem_sealed",
+    ),
+    (
+        "cia.confidentiality_pqc.encryption_at_rest",
+        "tests/pqc.rs::encryption_at_rest",
+    ),
+    (
+        "cia.confidentiality_pqc.key_identity_is_non_reversible",
+        "tests/pqc.rs::key_identity_is_non_reversible",
+    ),
+    (
+        "cia.confidentiality_pqc.payload_in_error_messages",
+        "tests/pqc.rs::payload_in_error_messages",
+    ),
+    (
+        "cia.confidentiality_pqc.payload_in_telemetry",
+        "tests/pqc.rs::payload_in_telemetry",
+    ),
+    (
+        "cia.confidentiality_pqc.cross_tenant_access",
+        "tests/pqc.rs::cross_tenant_access",
+    ),
+    (
+        "cia.confidentiality_pqc.cross_key_data_exposure",
+        "tests/pqc.rs::cross_key_data_exposure",
+    ),
+    (
+        "cia.integrity_pqc.signed_digest_is_cryptographic",
+        "tests/pqc.rs::signed_digest_is_cryptographic",
+    ),
+    ("cia.integrity_pqc.keyed_mac", "tests/pqc.rs::keyed_mac"),
+    (
+        "cia.integrity_pqc.silent_corruption",
+        "tests/pqc.rs::silent_corruption",
+    ),
+    (
+        "cia.integrity_pqc.digest_is_cryptographic_for_raw_content_digest",
+        "tests/pqc.rs::raw_content_digest_is_not_cryptographic",
+    ),
 ];
 
 /// Generate `#[tokio::test]` functions and a `COVERED` list from one invocation.

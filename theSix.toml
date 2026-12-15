@@ -1093,6 +1093,32 @@ Closing this honestly needs a decision, not a test:
 * add a real offload path and a blocking in-tree backend, then prove the backend's blocking work reaches `spawn_blocking`.
 """
 
+[[verification.invariant_waiver]]
+invariant = "cia.integrity_pqc.silent_generation_conflict"
+reason = """
+no test exercises this clause because the pqc serving path it describes is not in the tree. `SignedEntry::verify` checks the signature and the digest consistency (`src/crypto.rs`); nothing compares the signed entry's `generation` against the current generation at serve time, and `CacheManager` does not carry `SignedEntry`/`SealedEntry` at all yet.
+
+What *is* proven at the primitive layer is recorded alongside: a tampered `generation` field breaks the ML-DSA signature (the canonical bytes bind it) and is rejected — `src/crypto.rs`'s `signed_entry_verify` unit test — and `[pqc.signed_entry].cached_gen_equals_current_gen` states what the eventual integration must assert when serving.
+
+Closing this needs the integration decision, not a test: where the manager enforces verify-before-serve, and which error a signed entry with a stale generation reports.
+"""
+
+[[verification.invariant_waiver]]
+invariant = "cia.integrity_pqc.silent_stale_data_acceptance"
+reason = """
+no test exercises this clause because no pqc-aware read path exists to accept or reject stale data. The non-pqc analogue is proven — `tests/integration.rs::stale_service_is_reported_rather_than_silent` proves `cia.integrity.silent_stale_data_acceptance` for the plain tier path — but `SignedEntry`/`SealedEntry` are module-level primitives (`src/crypto.rs`) with no manager integration, so the pqc variant of the same guarantee has nothing to run against.
+
+Closing this follows the same integration decision as `cia.integrity_pqc.silent_generation_conflict`: a serve path that verifies before serving, with a typed rejection rather than a silent fallthrough.
+"""
+
+[[verification.invariant_waiver]]
+invariant = "cia.integrity_pqc.corrupt_data_promoted"
+reason = """
+no test exercises this clause because promotion through an pqc-checked path does not exist. The primitive half *is* proven: `tests/pqc.rs::silent_corruption` rejects a corrupted payload, digest and signature, and `signed_digest_is_cryptographic` shows tampering fails verification. What is missing is the layer the clause is actually about — `CacheManager` promotes without consulting `SignedEntry`, so "corrupted data is never promoted" describes behaviour no code path can exhibit yet.
+
+Closing this follows the same integration decision as the other two `cia.integrity_pqc` waivers: promotion and serve must run `verify` first, and a failed verification must surface as an error rather than a silent pass-through.
+"""
+
 
 # ---------------------------------------------------------------------------
 # PQC (thesix::crypto; `pqc` default-on; FIPS-203 ML-KEM + FIPS-204 ML-DSA)
