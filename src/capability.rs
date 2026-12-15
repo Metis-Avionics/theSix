@@ -73,8 +73,20 @@ impl CapabilityFlags {
     /// value behind when it reports failure.
     pub const ATOMIC_WRITE_OR_ERROR: CapabilityFlags = CapabilityFlags(1 << 6);
 
+    /// Every stored record on this rung carries an ML-DSA signature (and
+    /// optionally an ML-KEM/AEAD payload seal), and the rung refuses to serve a
+    /// record whose signature, binding fields or generation do not verify.
+    ///
+    /// Stamped by the sealed rung adapter itself, so a rung cannot claim it by
+    /// configuration: the flag appears exactly where `SealedTier` wraps the
+    /// backend, and its absence is how a consumer tells a sealed ladder from a
+    /// plain one. That is the policy-visible form of the sealing opt-out —
+    /// there is no setting that quietly leaves sealing off, only rungs that
+    /// report it off.
+    pub const SEALED: CapabilityFlags = CapabilityFlags(1 << 7);
+
     /// Every flag, for iteration and round-tripping.
-    pub const ALL: [CapabilityFlags; 7] = [
+    pub const ALL: [CapabilityFlags; 8] = [
         Self::IN_MEMORY,
         Self::VOLATILE,
         Self::PERSISTENT,
@@ -82,6 +94,7 @@ impl CapabilityFlags {
         Self::AUTHORITATIVE,
         Self::BLOCKING_IO,
         Self::ATOMIC_WRITE_OR_ERROR,
+        Self::SEALED,
     ];
 
     #[must_use]
@@ -136,6 +149,7 @@ impl CapabilityFlags {
             Self::AUTHORITATIVE => "authoritative",
             Self::BLOCKING_IO => "blocking_io",
             Self::ATOMIC_WRITE_OR_ERROR => "atomic_write_or_error",
+            Self::SEALED => "sealed",
             _ => "unknown",
         }
     }

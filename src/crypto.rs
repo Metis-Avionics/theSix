@@ -397,16 +397,26 @@ impl SignedEntry {
         Ok(e)
     }
 
-    /// Verify ML-DSA before anything else.
+    /// Verify ML-DSA **before** anything else (`[pqc.signed_entry]
+    /// .verify_before_integrity_check`): the signature over the canonical bytes
+    /// is checked first, and the payload's `ContentDigest` consistency is
+    /// checked second. The signature already binds the digest field, so a
+    /// record that passes the first check and fails the second is a record
+    /// whose bytes were damaged without a signature to answer for it — either
+    /// way the caller gets a typed rejection, never the payload.
     ///
     /// # Errors
     /// `PqcError::Verify` / `PqcError::UnknownKey`.
     pub fn verify(&self, keyring: &Keyring) -> Result<(), PqcError> {
-        // content digest consistency (accidental corruption)
+        // Signature first: authenticity gates integrity, never the reverse.
+        keyring.verify_trusted(&self.key_id, &self.canonical_bytes(), &self.signature)?;
+        // Content digest consistency (accidental corruption the signature
+        // already covers, checked here so a damaged payload is named even when
+        // the signature key is a trusted third party's).
         if ContentDigest::of_bytes(&self.payload).value() != self.content_digest {
             return Err(PqcError::Verify);
         }
-        keyring.verify_trusted(&self.key_id, &self.canonical_bytes(), &self.signature)
+        Ok(())
     }
 }
 

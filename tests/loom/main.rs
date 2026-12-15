@@ -358,3 +358,178 @@ fn an_entry_is_never_claimed_while_prepared() {
         assert!(!first && !second, "a prepared entry was claimable at all");
     });
 }
+
+// ---------------------------------------------------------------------------
+// The seal state machine (0.6.1): generation-bound signing under bumps.
+//
+// A sealed record binds the generation it was signed under; the reader serves
+// only a record whose generation still equals the live one. The real code
+// spreads this across `Cachelito` (generations, intents), `SealedTier` (sign
+// and decode) and the manager's post-read recheck — loom can model the
+// *decisions* faithfully without the real types: the same variables, the same
+// shard lock, and the same write window (sign at the live generation, land on
+// the rung, commit against the token).
+//
+// The writer is deliberately modelled as three separate steps with yields
+// between them, because that window is the thing under test: a bump landing
+// *inside* it is exactly the residue-then-refuse behaviour the sealed read
+// path must exhibit.
+// ---------------------------------------------------------------------------
+
+/// The miniature: control-plane generation, the rung's record slot, and
+/// whether the record was published.
+struct SealModel {
+    /// The control plane's generation for the key, shard-guarded.
+    generation: AtomicU64,
+    /// The generation stamped into whatever the rung slot holds; 0 = empty.
+    record_slot: AtomicU64,
+    /// Whether the record was committed and published.
+    published: loom::sync::atomic::AtomicBool,
+}
+
+impl SealModel {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            record_slot: AtomicU64::new(0),
+            published: loom::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// The writer as the manager orders it: read the live generation for the
+/// signature (the oracle call), land the record on the rung, then commit
+/// against the token read back at step one.
+fn seal_write(shard: &Shard, model: &SealModel) -> u64 {
+    // Sign: the adapter asks the control plane for the live generation.
+    let token = {
+        let _guard = shard.lock().expect("shard lock");
+        model.generation.load(Ordering::Acquire)
+    };
+    // The data step between sign and commit is the window a bump lands in.
+    loom::thread::yield_now();
+    {
+        let _guard = shard.lock().expect("shard lock");
+        model.record_slot.store(token, Ordering::Release);
+    }
+    loom::thread::yield_now();
+    // Commit: refused when the generation the token recorded moved.
+    {
+        let _guard = shard.lock().expect("shard lock");
+        if model.generation.load(Ordering::Acquire) == token {
+            model.published.store(true, Ordering::Release);
+        }
+    }
+    token
+}
+
+/// Another actor advances the generation: `bump_generation`, an invalidation,
+/// an eviction reservation or an unclean abort all take this shape.
+fn seal_bump(shard: &Shard, model: &SealModel) {
+    let _guard = shard.lock().expect("shard lock");
+    model.generation.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The reader: decode with the live generation, re-peek across the read
+/// window, serve only if both agree with the record and it was published.
+/// Returns `(served, generation observed at the peek)` so assertions can
+/// speak about the serve moment rather than the end of the run.
+fn seal_read_serve(shard: &Shard, model: &SealModel) -> (bool, u64) {
+    let _guard = shard.lock().expect("shard lock");
+    let peeked = model.generation.load(Ordering::Acquire);
+    let record = model.record_slot.load(Ordering::Acquire);
+    if record != peeked {
+        return (false, peeked);
+    }
+    let after = model.generation.load(Ordering::Acquire);
+    (
+        after == peeked && model.published.load(Ordering::Acquire),
+        peeked,
+    )
+}
+
+/// Every interleaving of sign, bump and read serves only a published record
+/// whose generation matches the control plane *at the moment of the read*. A
+/// bump inside the write window leaves residue the next reader refuses — the
+/// sealed staleness doctrine, exhaustive over this schedule space.
+#[test]
+fn the_seal_machine_never_serves_a_stale_record() {
+    require_loom!();
+    loom::model(|| {
+        let model = Arc::new(SealModel::new());
+        let shard: Arc<Shard> = Arc::new(Mutex::new(()));
+
+        let m1 = Arc::clone(&model);
+        let s1 = Arc::clone(&shard);
+        let writer = thread::spawn(move || seal_write(&s1, &m1));
+        let m2 = Arc::clone(&model);
+        let s2 = Arc::clone(&shard);
+        let bumper = thread::spawn(move || seal_bump(&s2, &m2));
+        let m3 = Arc::clone(&model);
+        let s3 = Arc::clone(&shard);
+        let reader = thread::spawn(move || seal_read_serve(&s3, &m3));
+
+        let signed_at = writer.join().expect("join");
+        bumper.join().expect("join");
+        let (served, served_at) = reader.join().expect("join");
+
+        let published = model.published.load(Ordering::SeqCst);
+        // Served only what was published and still current at serve time.
+        if served {
+            assert!(
+                published,
+                "a record was served that no commit ever published"
+            );
+            assert_eq!(
+                signed_at, served_at,
+                "a record signed at {signed_at} was served while the reader \
+                 observed the control plane at {served_at}"
+            );
+        }
+        // A bump anywhere before the reader's peek poisons the record: either
+        // the commit lost (residue, refused) or the record's own generation no
+        // longer matches at the reader.
+        if !published {
+            assert_eq!(
+                seal_read_serve(&shard, &model),
+                (false, model.generation.load(Ordering::SeqCst)),
+                "residue the writer failed to publish was served"
+            );
+        }
+    });
+}
+
+/// Two bumping actors: the generation advances by exactly two and no read can
+/// serve a record bound to any earlier generation.
+#[test]
+fn two_generation_advances_refuse_every_earlier_record() {
+    require_loom!();
+    loom::model(|| {
+        let model = Arc::new(SealModel::new());
+        let shard: Arc<Shard> = Arc::new(Mutex::new(()));
+
+        assert_eq!(seal_write(&shard, &model), 0, "the first write signs at 0");
+        assert!(model.published.load(Ordering::SeqCst), "committed cleanly");
+
+        let s1 = Arc::clone(&shard);
+        let m1 = Arc::clone(&model);
+        let s2 = Arc::clone(&shard);
+        let m2 = Arc::clone(&model);
+        let a = thread::spawn(move || seal_bump(&s1, &m1));
+        let b = thread::spawn(move || seal_bump(&s2, &m2));
+        a.join().expect("join");
+        b.join().expect("join");
+
+        assert_eq!(
+            model.generation.load(Ordering::SeqCst),
+            2,
+            "two bumps advanced the generation by two"
+        );
+        let (refused, _) = seal_read_serve(&shard, &model);
+        assert!(!refused, "the record signed at 0 refuses at generation 2");
+        // The write that supersedes it signs at the new generation and serves.
+        assert_eq!(seal_write(&shard, &model), 2);
+        let (served, _) = seal_read_serve(&shard, &model);
+        assert!(served, "the fresh record serves");
+    });
+}

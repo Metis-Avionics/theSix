@@ -923,6 +923,18 @@ pub const INVARIANT_PROOFS: &[(&str, &str)] = &[
         "cia.integrity_pqc.digest_is_cryptographic_for_raw_content_digest",
         "tests/pqc.rs::raw_content_digest_is_not_cryptographic",
     ),
+    (
+        "cia.integrity_pqc.silent_generation_conflict",
+        "tests/pqc.rs::a_generation_bump_rejects_the_sealed_entry_loudly",
+    ),
+    (
+        "cia.integrity_pqc.silent_stale_data_acceptance",
+        "tests/pqc.rs::a_stale_sealed_value_is_never_served",
+    ),
+    (
+        "cia.integrity_pqc.corrupt_data_promoted",
+        "tests/pqc.rs::a_corrupted_record_is_never_promoted",
+    ),
 ];
 
 /// Generate `#[tokio::test]` functions and a `COVERED` list from one invocation.

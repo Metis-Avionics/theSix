@@ -15,7 +15,7 @@
 
 [spec]
 name = "theSix"
-version = "0.6.0"
+version = "0.6.1"
 kind = "hpa-data-continuity-pipeline"
 status = "architectural-revision"
 
@@ -388,6 +388,11 @@ soak = ["soak"]
 contract = ["contract"]
 backends = ["backends", "oxigraph_backend"]
 autonomy = ["autonomy"]
+# The pqc layer: primitive ML-DSA/ML-KEM invariants, and the 0.6.1
+# seal-every-tier manager integration (sealed round-trips, generation-bound
+# staleness, tamper rejection, promotion refusals) — the proving tests the
+# three discharged `cia.integrity_pqc` waivers cite.
+pqc = ["pqc"]
 
 [testing.negative]
 required = true
@@ -699,6 +704,7 @@ order = [
     "clippy",
     "doc",
     "unit",
+    "pqc",
     "negative",
     "fault_injection",
     "property",
@@ -792,6 +798,13 @@ kind = "test"
 targets = ["integration", "hierarchy", "policy", "stampede"]
 features = ["--all-features"]
 description = "Core continuity behaviour: round-trips, TTL, generation rejection, single-flight, policy."
+
+[[verification.gate]]
+name = "pqc"
+kind = "test"
+targets = ["pqc"]
+features = ["--all-features"]
+description = "FIPS-203/204 primitive invariants plus the sealed manager integration: sealed round-trips, generation-bound staleness rejected as Corrupted, tamper rejection at the record boundary, corruption refusal on promotion."
 
 [[verification.gate]]
 name = "negative"
@@ -1010,7 +1023,7 @@ covers = ["doc"]
 [[verification.ci_job]]
 job = "test"
 check_name = "Tests (${{ matrix.layer }})"
-covers = ["unit", "negative", "fault_injection", "property", "concurrency", "capability", "recovery", "durability", "security", "backends", "autonomy"]
+covers = ["unit", "pqc", "negative", "fault_injection", "property", "concurrency", "capability", "recovery", "durability", "security", "backends", "autonomy"]
 
 [[verification.ci_job]]
 job = "doctest"
@@ -1093,32 +1106,6 @@ Closing this honestly needs a decision, not a test:
 * add a real offload path and a blocking in-tree backend, then prove the backend's blocking work reaches `spawn_blocking`.
 """
 
-[[verification.invariant_waiver]]
-invariant = "cia.integrity_pqc.silent_generation_conflict"
-reason = """
-no test exercises this clause because the pqc serving path it describes is not in the tree. `SignedEntry::verify` checks the signature and the digest consistency (`src/crypto.rs`); nothing compares the signed entry's `generation` against the current generation at serve time, and `CacheManager` does not carry `SignedEntry`/`SealedEntry` at all yet.
-
-What *is* proven at the primitive layer is recorded alongside: a tampered `generation` field breaks the ML-DSA signature (the canonical bytes bind it) and is rejected — `src/crypto.rs`'s `signed_entry_verify` unit test — and `[pqc.signed_entry].cached_gen_equals_current_gen` states what the eventual integration must assert when serving.
-
-Closing this needs the integration decision, not a test: where the manager enforces verify-before-serve, and which error a signed entry with a stale generation reports.
-"""
-
-[[verification.invariant_waiver]]
-invariant = "cia.integrity_pqc.silent_stale_data_acceptance"
-reason = """
-no test exercises this clause because no pqc-aware read path exists to accept or reject stale data. The non-pqc analogue is proven — `tests/integration.rs::stale_service_is_reported_rather_than_silent` proves `cia.integrity.silent_stale_data_acceptance` for the plain tier path — but `SignedEntry`/`SealedEntry` are module-level primitives (`src/crypto.rs`) with no manager integration, so the pqc variant of the same guarantee has nothing to run against.
-
-Closing this follows the same integration decision as `cia.integrity_pqc.silent_generation_conflict`: a serve path that verifies before serving, with a typed rejection rather than a silent fallthrough.
-"""
-
-[[verification.invariant_waiver]]
-invariant = "cia.integrity_pqc.corrupt_data_promoted"
-reason = """
-no test exercises this clause because promotion through an pqc-checked path does not exist. The primitive half *is* proven: `tests/pqc.rs::silent_corruption` rejects a corrupted payload, digest and signature, and `signed_digest_is_cryptographic` shows tampering fails verification. What is missing is the layer the clause is actually about — `CacheManager` promotes without consulting `SignedEntry`, so "corrupted data is never promoted" describes behaviour no code path can exhibit yet.
-
-Closing this follows the same integration decision as the other two `cia.integrity_pqc` waivers: promotion and serve must run `verify` first, and a failed verification must surface as an error rather than a silent pass-through.
-"""
-
 
 # ---------------------------------------------------------------------------
 # PQC (thesix::crypto; `pqc` default-on; FIPS-203 ML-KEM + FIPS-204 ML-DSA)
@@ -1191,6 +1178,36 @@ serde_round_trip = true
 signed_entry = true
 sealed_entry = true
 
+# The 0.6.1 seal-every-tier integration (src/seal.rs). The record plane: a
+# sealed manager's rungs are SealedTier adapters over tiers whose stored type
+# is the signed record, so SignedEntry/SealedEntry travel through every tier —
+# including L0-L2 memory stubs — and no unsealed value reaches a rung. The
+# three former `[[verification.invariant_waiver]]` rows under
+# `cia.integrity_pqc` are discharged by the proving tests named in
+# testkit::coverage::INVARIANT_PROOFS; the clauses themselves are the
+# `[cia.integrity_pqc]` flags above.
+[pqc.integration]
+required = true
+feature = "pqc"
+manager_carriage_of_signed_entry = true
+record_plane_carries_signed_entry = true
+# The adapter signs payload + framed key + generation + tenant with the
+# construction-time keyring, exactly the SignedEntry::sign schema.
+signs_payload_key_generation_tenant = true
+# The manager installs a live generation source over its own control plane;
+# signing happens between prepare and the data write, so the bound generation
+# is the one the value commits under.
+manager_generation_source_is_control_plane = true
+# Every generation advance (bump/invalidate/eviction/unclean abort) poisons
+# existing records for that key: the next read reports CacheError::Corrupted
+# instead of serving. Staleness is a corruption verdict, never a silent serve.
+generation_bump_rejects_stale_as_corrupted = true
+# The Off posture names its reason; the mode is visible in seal_policy() and
+# in the SEALED capability flag the adapters stamp. No silent opt-out.
+opt_out_requires_recorded_reason = true
+verify_before_serve_enforced = "sealed_rung_adapter_and_manager_recheck"
+confidentiality_layer = "ml_kem_sealed_entry_beneath_the_outer_signature"
+
 [cia.integrity_pqc]
 signed_digest_is_cryptographic = true
 keyed_mac = "ml-dsa"
@@ -1218,4 +1235,10 @@ cas = true
 entry_state = true
 invalidate_resource = true
 daf_gen_mirrored = true                  # _daf_gen + Cachelito::bump_generation
+# 0.6.1 seal integration: every sealed record binds the control-plane
+# generation, and serving compares the record's generation against the live
+# one at decode time and again after the read window (src/seal.rs,
+# [pqc.integration]).
+generation_bound_into_sealed_records = true
+sealed_stale_is_corrupted_not_served = true
 no_clear_no_shake_no_delete_prefix = true

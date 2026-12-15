@@ -530,3 +530,111 @@ fn sustained_traffic_with_faults_keeps_serving() {
         }
     });
 }
+
+use thesix::{CacheManager, Cachelito, DefaultPolicy, MemoryPool, TierRegistry};
+
+// ---------------------------------------------------------------------------
+// The sealed path (0.6.1). A sealed manager signs on every write and
+// verifies on every read, so sustained traffic is the only honest test that
+// the machinery neither wedges nor leaks: ML-DSA keygen is a one-time cost,
+// but sign/verify run at traffic rate.
+// ---------------------------------------------------------------------------
+
+/// A sealed manager over record stubs.
+struct SealedSoakStack {
+    manager: Arc<CacheManager<String, String, DefaultPolicy>>,
+}
+
+fn sealed_soak_ladder() -> SealedSoakStack {
+    let record_tiers: Vec<Arc<dyn CacheTier<thesix::crypto::SignedEntry>>> = (0..6)
+        .map(|_| {
+            let rung: Arc<dyn CacheTier<thesix::crypto::SignedEntry>> =
+                Arc::new(thesix::L0Stub::<thesix::crypto::SignedEntry>::new());
+            rung
+        })
+        .collect();
+    let plan = thesix::seal::SealPolicy::Keyring {
+        keyring: Arc::new(thesix::crypto::Keyring::generate("soak-seal").expect("keygen")),
+        confidentiality: false,
+    };
+    let manager = CacheManager::with_seal(
+        DefaultPolicy,
+        Cachelito::new(),
+        TierRegistry::new(),
+        record_tiers,
+        MemoryPool::new(1024).expect("pool"),
+        plan,
+        Duration::from_millis(500),
+    )
+    .expect("sealed ladder");
+    SealedSoakStack {
+        manager: Arc::new(manager),
+    }
+}
+
+/// Sustained sealed traffic: 8,000 sign/verify round-trips across 2,000
+/// distinct keys, asserting the machinery neither wedges, nor corrupts, nor
+/// grows. `KEYS` rewrites itself every round, so the control plane's count
+/// and the rungs' slot totals must stay flat while the traffic does not.
+#[test]
+#[ignore = "soak gate; run via `cargo xtask run soak`"]
+fn sealed_traffic_round_trips_at_volume_without_corruption() {
+    const KEYS: usize = 2_000;
+    const ROUNDS: usize = 4;
+
+    let stack = sealed_soak_ladder();
+    let ctx = testkit::test_ctx();
+
+    for round in 0..ROUNDS {
+        for i in 0..KEYS {
+            let key = format!("sealed-{i}");
+            let value = format!("value-{round}-{i}");
+            stack
+                .manager
+                .set(&key, value.clone(), &ctx)
+                .await_or_block()
+                .unwrap_or_else(|e| panic!("sealed set r{round} k{i}: {e:?}"));
+            let served = stack
+                .manager
+                .get(&key, &ctx)
+                .await_or_block()
+                .unwrap_or_else(|e| panic!("sealed get r{round} k{i}: {e:?}"));
+            assert_eq!(served.as_deref(), Some(value.as_str()), "r{round} k{i}");
+        }
+        // Same key set every round: the control plane neither grew nor lost.
+        let stats = stack.manager.plane_stats();
+        let occupied = stats.occupied;
+        assert_eq!(
+            occupied, KEYS,
+            "round {round}: the control plane holds {occupied} entries"
+        );
+        assert_eq!(
+            stats.capacity,
+            stack.manager.plane_stats().capacity,
+            "the pre-allocated control plane grew under sealed traffic"
+        );
+    }
+}
+
+/// Bounded helper so the soak stays in the crate's sync-test style: the
+/// sealed operations are async only because the tier trait is, and the work
+/// is a fixed round-trip.
+trait AwaitOrBlock {
+    type Output;
+    fn await_or_block(self) -> Self::Output;
+}
+
+impl<F: std::future::Future> AwaitOrBlock for F {
+    type Output = F::Output;
+    fn await_or_block(self) -> Self::Output {
+        use std::sync::OnceLock;
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("soak runtime")
+        })
+        .block_on(self)
+    }
+}

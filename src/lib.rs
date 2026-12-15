@@ -193,6 +193,8 @@ pub mod key;
 pub mod manager;
 pub mod policy;
 pub mod pool;
+#[cfg(feature = "pqc")]
+pub mod seal;
 pub mod telemetry;
 pub mod tier;
 
@@ -223,6 +225,8 @@ pub use policy::{
     PopulationStrategy, StrictPolicy,
 };
 pub use pool::MemoryPool;
+#[cfg(feature = "pqc")]
+pub use seal::{CachelitoSealSource, SealGenerations, SealPayload, SealPolicy, SealedTier};
 pub use telemetry::{
     KeyIdentity, LatencyPercentiles, NoTelemetry, Operation, OperationRecord, Outcome,
     RingTelemetry, SharedSink, TelemetrySink,
@@ -280,5 +284,52 @@ mod contract_machine_check {
             contract.contains("unsafe_code = \"forbid\""),
             "PQC code forbids unsafe"
         );
+    }
+
+    /// The seal-every-tier integration is a contract decision, not just code:
+    /// the three former `cia.integrity_pqc` waivers were discharged by real
+    /// proving tests, and the `[pqc.integration]` table now records the shape
+    /// of that integration. If a waiver row ever returns, this is the unit
+    /// that should catch the drift before any gate does.
+    #[test]
+    fn contract_seal_integration_is_recorded_and_the_waivers_are_gone() {
+        let contract = include_str!("../theSix.toml");
+
+        // The three integrity_pqc clauses were waived pending this wave; they
+        // are now bound to proving tests in `tests/pqc.rs` and must appear no
+        // more than once — as a `[cia.integrity_pqc]` flag, never as a
+        // `[[verification.invariant_waiver]]` row.
+        for clause in [
+            "silent_generation_conflict",
+            "silent_stale_data_acceptance",
+            "corrupt_data_promoted",
+        ] {
+            let as_waiver = format!("invariant = \"cia.integrity_pqc.{clause}\"");
+            assert!(
+                !contract.contains(&as_waiver),
+                "the waiver row for cia.integrity_pqc.{clause} is back; the sealed \
+                 serving path in `src/seal.rs` and the proving tests in \
+                 `tests/pqc.rs` exist, so a waiver here would be a false claim"
+            );
+            let as_flag = format!("{clause} = false");
+            assert!(
+                contract.contains(&as_flag),
+                "cia.integrity_pqc.{clause} must stay declared in the contract"
+            );
+        }
+
+        // The integration shape is now contract text `[pqc.integration]`.
+        for row in [
+            "record_plane_carries_signed_entry = true",
+            "manager_generation_source_is_control_plane = true",
+            "generation_bump_rejects_stale_as_corrupted = true",
+            "opt_out_requires_recorded_reason = true",
+        ] {
+            assert!(
+                contract.contains(row),
+                "[pqc.integration] must declare {row}; the contract is the source \
+                 of truth the seal plane implements"
+            );
+        }
     }
 }

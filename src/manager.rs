@@ -263,7 +263,7 @@ const fn attempt_unreachable() -> bool {
 
 pub struct CacheManager<K, V, P> {
     policy: P,
-    cachelito: Cachelito,
+    cachelito: std::sync::Arc<Cachelito>,
     tier_registry: TierRegistry,
     tiers: Vec<Arc<dyn CacheTier<V>>>,
     _pool: MemoryPool<V>,
@@ -279,6 +279,11 @@ pub struct CacheManager<K, V, P> {
     /// a process-wide mutable that tests cannot isolate, and observability that
     /// cannot be isolated cannot be asserted on.
     telemetry: SharedSink,
+    /// The sealing posture this manager was built with. Every construction
+    /// path names one — there is no default posture an operator can fall into
+    /// without it being visible here.
+    #[cfg(feature = "pqc")]
+    seal: crate::seal::SealPolicy,
     _key: PhantomData<K>,
 }
 
@@ -348,6 +353,68 @@ where
     ) -> Self {
         CacheManager {
             policy,
+            cachelito: std::sync::Arc::new(cachelito),
+            tier_registry,
+            tiers,
+            _pool: pool,
+            wait_timeout,
+            authority_tier: crate::policy::AUTHORITY_TIER,
+            telemetry: std::sync::Arc::new(crate::telemetry::NoTelemetry),
+            #[cfg(feature = "pqc")]
+            seal: crate::seal::SealPolicy::off_predeclared(),
+            _key: PhantomData,
+        }
+    }
+
+    /// The same manager built as a **sealed** ladder.
+    ///
+    /// `record_tiers` are tiers whose stored type is the signed record
+    /// ([`crate::crypto::SignedEntry`]); this constructor wraps each one in a
+    /// verify-before-serve [`SealedTier`](crate::seal::SealedTier) adapter
+    /// bound to the keyring handle in `seal`, and installs a live generation
+    /// source over this manager's own control plane so records are signed at
+    /// the generation they commit under and refused on read once that
+    /// generation advances. See [`crate::seal`] for the full semantics.
+    ///
+    /// The keyring handle is part of construction: a manager either carries it
+    /// (every rung sealed, `CapabilityFlags::SEALED` stamped on the report) or
+    /// was built without it and says so through [`Self::seal_policy`]. There
+    /// is no flag that turns sealing off after this constructor has run.
+    ///
+    /// # Errors
+    /// `ConfigurationError` when `seal` is an `Off` plan — a sealed ladder has
+    /// no keyring to verify its records with, so the call is a configuration
+    /// mistake, not an empty ladder.
+    #[cfg(feature = "pqc")]
+    pub fn with_seal(
+        policy: P,
+        cachelito: Cachelito,
+        tier_registry: TierRegistry,
+        record_tiers: Vec<Arc<dyn CacheTier<crate::crypto::SignedEntry>>>,
+        pool: MemoryPool<V>,
+        seal: crate::seal::SealPolicy,
+        wait_timeout: Duration,
+    ) -> Result<Self, CacheError>
+    where
+        V: crate::seal::SealPayload,
+    {
+        if !seal.is_sealing() {
+            return Err(CacheError::ConfigurationError);
+        }
+        let cachelito = std::sync::Arc::new(cachelito);
+        let source: std::sync::Arc<dyn crate::seal::SealGenerations> =
+            std::sync::Arc::new(crate::seal::CachelitoSealSource::new(cachelito.clone()));
+        let tiers = record_tiers
+            .into_iter()
+            .map(|record_tier| {
+                let adapter =
+                    crate::seal::SealedTier::new(record_tier, seal.clone(), source.clone())?;
+                let erased: Arc<dyn CacheTier<V>> = Arc::new(adapter);
+                Ok(erased)
+            })
+            .collect::<Result<Vec<_>, CacheError>>()?;
+        Ok(CacheManager {
+            policy,
             cachelito,
             tier_registry,
             tiers,
@@ -355,8 +422,9 @@ where
             wait_timeout,
             authority_tier: crate::policy::AUTHORITY_TIER,
             telemetry: std::sync::Arc::new(crate::telemetry::NoTelemetry),
+            seal,
             _key: PhantomData,
-        }
+        })
     }
 
     /// The same manager with a different authority rung.
@@ -400,6 +468,70 @@ where
     #[must_use]
     pub const fn authority_tier(&self) -> TierId {
         self.authority_tier
+    }
+
+    /// The sealing posture this manager was built with.
+    ///
+    /// A `Keyring` posture means every rung stores signed records and the
+    /// read paths refuse a record whose signature, binding fields or
+    /// generation does not verify. An `Off` posture names why the manager is
+    /// unsealed; the same fact is visible in the capability report as the
+    /// absence of [`crate::capability::CapabilityFlags::SEALED`].
+    #[must_use]
+    #[cfg(feature = "pqc")]
+    pub fn seal_policy(&self) -> &crate::seal::SealPolicy {
+        &self.seal
+    }
+
+    /// Whether every bound rung carries signed records.
+    #[must_use]
+    #[cfg(feature = "pqc")]
+    pub fn is_sealed(&self) -> bool {
+        self.seal.is_sealing()
+    }
+
+    /// The manager half of verify-before-serve, re-applied after a read.
+    ///
+    /// The rung adapter verified the record against the live generation at
+    /// decode time; this recheck closes the window after the decode: if the
+    /// control plane's generation for the key moved across the tier read, the
+    /// value this thread is holding was superseded while it was in flight, and
+    /// serving it would be the silent stale acceptance the
+    /// `cia.integrity_pqc` clauses forbid. Divergence therefore reports
+    /// [`CacheError::Corrupted`] — the stale record is treated as corrupted
+    /// garbage, never served, never swallowed into a miss.
+    ///
+    /// A no-op on an unsealed manager, whose read paths keep their plain
+    /// semantics.
+    #[cfg(feature = "pqc")]
+    fn assert_seal_currency(
+        &self,
+        framed_key: &[u8],
+        expected: crate::Generation,
+    ) -> Result<(), CacheError> {
+        if !self.is_sealed() {
+            return Ok(());
+        }
+        let after = self.cachelito.peek(framed_key)?;
+        if after.state != EntryState::Ready || after.generation != expected {
+            return Err(CacheError::Corrupted);
+        }
+        Ok(())
+    }
+
+    /// The same recheck against a snapshot the caller has already peeked, so
+    /// the read path does not take the shard lock twice. The plain B19 state
+    /// recheck runs beside it; this adds only the sealed-generation clause.
+    #[cfg(feature = "pqc")]
+    fn seal_currency_of_snapshot(
+        &self,
+        after: &ControlSnapshot,
+        expected: crate::Generation,
+    ) -> Result<(), CacheError> {
+        if self.is_sealed() && after.generation != expected {
+            return Err(CacheError::Corrupted);
+        }
+        Ok(())
     }
 
     /// Emit one operation record.
@@ -614,9 +746,8 @@ where
     }
 
     pub fn cachelito(&self) -> &Cachelito {
-        &self.cachelito
+        self.cachelito.as_ref()
     }
-
     /// Aggregate, payload-free control-plane statistics.
     ///
     /// A pass-through to [`Cachelito::plane_stats`](crate::control::cachelito::Cachelito::plane_stats),
@@ -829,11 +960,19 @@ where
                 // served. Rechecking state keeps this consistent with the
                 // `InFlight` arm above, which also reports `Miss` once the
                 // settled entry is not `Ready`.
+                //
+                // The sealed ladder adds one clause (`seal_currency_of_snapshot`):
+                // there, the served record carries the generation it was signed
+                // under, and any generation move across the read window turns
+                // the read into a loud `Corrupted` rather than a served value.
                 if result.is_ok()
                     && let Ok(after) = self.cachelito.peek(key_ref.0)
-                    && !matches!(after.state, EntryState::Ready)
                 {
-                    return Err(CacheError::Miss);
+                    if !matches!(after.state, EntryState::Ready) {
+                        return Err(CacheError::Miss);
+                    }
+                    #[cfg(feature = "pqc")]
+                    self.seal_currency_of_snapshot(&after, snapshot.generation)?;
                 }
                 result
             }
@@ -870,6 +1009,12 @@ where
                     .observed_read(Operation::Get, &key_ref, after.tier, tier.get(&key_ref))
                     .await;
                 self.record_read(after.tier, &result);
+                if result.is_ok() {
+                    // Sealed: the waiter's own generation, re-checked after the
+                    // tier read (see `assert_seal_currency`).
+                    #[cfg(feature = "pqc")]
+                    self.assert_seal_currency(key_ref.0, after.generation)?;
+                }
                 result
             }
             _ => {
@@ -942,7 +1087,14 @@ where
                     )
                     .await
                 {
-                    Ok(Some(v)) => return Ok(v),
+                    Ok(Some(v)) => {
+                        // Sealed: the value in hand was verified at decode by
+                        // the rung adapter; the currency recheck closes the
+                        // window after the decode.
+                        #[cfg(feature = "pqc")]
+                        self.assert_seal_currency(key_ref.0, snapshot.generation)?;
+                        return Ok(v);
+                    }
                     Ok(None) => {}
                     Err(e) => return Err(e),
                 }
@@ -1464,7 +1616,10 @@ where
             // not the same as "there is none". Swallowing it into `None` would
             // report a present value as absent.
             match self.bound_tier(&before.tier) {
-                Some(tier) => self.bounded(tier.get(&key_ref)).await.unwrap_or_default(),
+                Some(tier) => {
+                    self.refresh_current(&tier, &key_ref, before.generation)
+                        .await?
+                }
                 None => None,
             }
         } else {
@@ -1723,6 +1878,49 @@ where
         }
     }
 
+    /// Read the current value for `refresh`, sealed-aware.
+    ///
+    /// Unsealed: exactly the old behaviour — a tier error means "cannot tell",
+    /// absorbed into `None`. Sealed: `tier.get` verified the record at decode
+    /// time, so a failure *is* the answer (corruption, or a generation the
+    /// control plane already left behind) and propagates instead of being
+    /// absorbed — a corrupt current must never resurface later as the
+    /// stale-while-revalidate fallback. The currency recheck keeps a
+    /// generation bump that landed inside the read from being served as
+    /// `Stale` afterwards.
+    #[cfg(feature = "pqc")]
+    async fn refresh_current(
+        &self,
+        tier: &Arc<dyn CacheTier<V>>,
+        key_ref: &KeyRef<'_>,
+        expected: crate::Generation,
+    ) -> Result<Option<V>, CacheError> {
+        if self.is_sealed() {
+            match self.bounded(tier.get(key_ref)).await? {
+                Some(v) => {
+                    self.assert_seal_currency(key_ref.0, expected)?;
+                    Ok(Some(v))
+                }
+                None => Ok(None),
+            }
+        } else {
+            Ok(self.bounded(tier.get(key_ref)).await.unwrap_or_default())
+        }
+    }
+
+    /// As [`Self::refresh_current`], on a manager built without the `pqc`
+    /// feature: no sealed rungs are possible, so the old behaviour stands.
+    #[cfg(not(feature = "pqc"))]
+    async fn refresh_current(
+        &self,
+        tier: &Arc<dyn CacheTier<V>>,
+        key_ref: &KeyRef<'_>,
+        expected: crate::Generation,
+    ) -> Result<Option<V>, CacheError> {
+        let _ = expected;
+        Ok(self.bounded(tier.get(key_ref)).await.unwrap_or_default())
+    }
+
     /// The rung bound at `tier_id`, or `None` if nothing is bound there.
     ///
     /// # Why this returns `Option`
@@ -1909,7 +2107,12 @@ where
             )
             .await?
         {
-            Some(v) => Ok(v),
+            Some(v) => {
+                // Sealed: currency recheck after the tier read, before serve.
+                #[cfg(feature = "pqc")]
+                self.assert_seal_currency(key_ref.0, after.generation)?;
+                Ok(v)
+            }
             // The control plane says Ready but the rung has nothing. Report the
             // disagreement rather than looping: a retry loop here would be an
             // unbounded repopulation attempt.
@@ -2069,6 +2272,9 @@ where
     ) -> Result<V, CacheError> {
         let mut buf = [0u8; MAX_KEY_SIZE];
         let key_ref = Self::encode_key(key, ctx, &mut buf)?;
+        // Sealed: serve-time currency is judged against the live generation.
+        #[cfg(feature = "pqc")]
+        let expected = self.cachelito.key_generation(key_ref.0);
 
         for tier_id in crate::policy::cache_ladder() {
             if !self.has_tier(&tier_id) {
@@ -2082,10 +2288,24 @@ where
             };
             match self.bounded(tier.get(&key_ref)).await {
                 Ok(Some(v)) => {
+                    // Sealed: the adapter verified the record at decode; the
+                    // currency recheck closes the post-decode window before a
+                    // fallback value reaches the caller.
+                    #[cfg(feature = "pqc")]
+                    self.assert_seal_currency(key_ref.0, expected)?;
                     self.record_fallback(&key_ref, tier_id, cause);
                     return Ok(v);
                 }
                 Ok(None) => continue,
+                // Sealed mode refuses to *skip* a record that failed
+                // verification: a corrupt record surfacing in a fallback scan
+                // is exactly the corruption signal the clauses demand be loud,
+                // and swallowing it here would hide it behind the scan's
+                // benign error policy.
+                #[cfg(feature = "pqc")]
+                Err(CacheError::Corrupted) if self.is_sealed() => {
+                    return Err(CacheError::Corrupted);
+                }
                 Err(_) => continue,
             }
         }
