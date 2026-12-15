@@ -162,6 +162,7 @@
 //! | [`capability`] | `TierCapability` and its three reporting axes |
 //! | [`continuity`] | Continuity states, recovery direction and outcomes |
 //! | [`integrity`] | Content digests, key fingerprints, slot placement |
+//! | [`seal`] | The sealed record plane: every tier stores signed (optionally ML-KEM-sealed) entries; verify-before-serve |
 //! | [`telemetry`] | `OperationRecord`, `TelemetrySink`, latency percentiles |
 //! | [`tier`] | The `CacheTier` trait and the L0-L6 bindings |
 //! | [`entry`] | `EntryState`, `Generation`, `CommitToken` |
