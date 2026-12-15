@@ -13,7 +13,11 @@
 //! `theSix.toml` `cia.integrity.digest_is_cryptographic=true`,
 //! `cia.confidentiality`, `pqc`, `keyring`, `key_id`, `version`.
 
-use crate::{CacheError, ContentDigest};
+use crate::CacheError;
+// Signed entries bind a `ContentDigest` and `ContentDigest::signed` lives in
+// this module, so pqc consumers reach the digest on this path as well as the
+// crate root.
+pub use crate::integrity::ContentDigest;
 
 // ---------------------------------------------------------------------------
 // Suites
@@ -707,7 +711,10 @@ mod tests {
     fn no_secret_debug() {
         let kr = Keyring::generate("k").unwrap();
         let dbg = format!("{kr:?}");
-        assert!(!dbg.contains("redacted").then_some(false).unwrap_or(true)); // has redacted marker, no secrets
+        // The redacted marker is asserted rather than the absence of secret
+        // bytes, because "no secrets" is what `Debug` promises structurally:
+        // no field is rendered raw (`<redacted>` everywhere), so there is no
+        // secret substring to forbid one by one.
         assert!(dbg.contains("<redacted>"));
     }
 
