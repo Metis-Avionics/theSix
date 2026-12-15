@@ -135,7 +135,13 @@ async fn a_committed_value_survives_a_restart() {
         "substituted: no restart-durable backend compiled in; \
          run with --features sled for the drop-and-reopen case"
     );
-    assert!(!cfg!(feature = "sled"));
+    // Compile-time belt-and-braces: this alternative exists only under
+    // `cfg(not(feature = "sled"))`, so the assertion is constant there and
+    // belongs in a const block. A build that flips the attribute above without
+    // keeping this in step fails to compile rather than passing vacuously.
+    const {
+        assert!(!cfg!(feature = "sled"));
+    }
 }
 
 /// Authority loss must be observable, not silent.

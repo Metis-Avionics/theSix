@@ -927,10 +927,16 @@ async fn substituted_malformed_response() {
         "substituted: no byte-framed backend compiled in; \
          run with --features sled for the framed-record case"
     );
-    assert!(
-        !cfg!(feature = "sled"),
-        "this branch runs only when sled is absent"
-    );
+    // Compile-time, not runtime: under `cfg(not(feature = "sled"))` the
+    // condition is constant (clippy::assertions_on_constants), and the guard's
+    // job is to break the build if the attribute above is flipped without
+    // keeping this branch in step, not to run a check every test pass.
+    const {
+        assert!(
+            !cfg!(feature = "sled"),
+            "this branch runs only when sled is absent"
+        );
+    }
 }
 
 #[cfg(not(feature = "sled"))]
@@ -940,7 +946,10 @@ async fn substituted_process_restart() {
         "substituted: no restart-durable backend compiled in; \
          run with --features sled for the drop-and-reopen case"
     );
-    assert!(!cfg!(feature = "sled"));
+    // Same compile-time guard as `substituted_malformed_response`.
+    const {
+        assert!(!cfg!(feature = "sled"));
+    }
 }
 /// The registry and the contract must agree, or this file is testing a fiction.
 #[test]
