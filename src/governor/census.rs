@@ -24,10 +24,13 @@ use crate::telemetry::KeyIdentity;
 
 /// The framing budget the manager itself encodes keys into.
 ///
-/// Mirrored from `CacheManager`'s private constant: a census entry whose frame
-/// exceeds it could never be encoded by a manager operation, so registering one
-/// must fail here rather than fail mid-tick on every move.
-const MANAGER_KEY_BUDGET: usize = 256;
+/// `crate::key::MAX_KEY_SIZE`, not a second number: the census and the
+/// manager must agree, or a census entry whose frame exceeds the manager's
+/// budget could never be encoded by a manager operation, so registering one
+/// must fail here rather than fail mid-tick on every move. (An earlier
+/// private copy here said 256 while the public bound said 512 — the same
+/// two-bounds finding as A7 in the hardening inventory.)
+use crate::key::MAX_KEY_SIZE as MANAGER_KEY_BUDGET;
 
 /// One movable key, with its derived identity.
 #[derive(Debug, Clone)]
@@ -92,7 +95,9 @@ impl<K: Key> KeyCensus<K> {
     /// A snapshot of the registered keys, in registration order.
     #[must_use]
     pub fn entries(&self) -> Vec<CensusKey<K>> {
-        self.entries.read().map(|e| e.clone()).unwrap_or_default()
+        self.entries
+            .read()
+            .map_or_else(|_| Vec::new(), |e| e.clone())
     }
 
     /// The count of registered keys.

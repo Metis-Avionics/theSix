@@ -1,0 +1,55 @@
+# mitred PoC gate — theSix-scoped configuration.
+#
+# Portable: the only instance-specific parts are `repos`, `surface.yaml`
+# and the gate thresholds below. The Rust mitred will replace this PoC
+# gate with the native implementation; until then this is the gate that
+# runs in CI.
+schema_version: 1
+
+# Scope guardrails (mitred design, Leo-approved 2026-12-10):
+# authorized targets only (the repo below), test instances + test data
+# only, detection/mapping/reporting — no auto-exploit, no RCE, no
+# credential theft, no C2, no zero-days.
+scope:
+  authorized_targets: [theSix]
+  test_only: true
+  no_auto_exploit: true
+
+repos:  # [INSTANCE] repos analysed by this run (paths are repo-relative)
+  - name: theSix
+    path: .
+    languages: [rust]
+
+datasets:  # pinned; vendored id lists under mitred/data/normalized/
+  attack:
+    version: "20.1"          # x-mitre-collection, modified 2026-11-05
+    source: mitre-attack/attack-stix-data
+  capec:
+    version: "STIX 2.1 (mitre/cti)"
+    source: mitre/cti
+  cwe:
+    version: "5.0"
+    source: cwe.mitre.org
+  d3fend:
+    version: "1.6.0"         # owl:versionIRI
+    source: d3fend.mitre.org/ontologies/d3fend.owl
+
+stores:  # dogfood our own L5 tiers — PoC multi-repo run only, NOT the CI gate
+  oxigraph:
+    path: graph/threat-graph.oxigraph   # in-process Store, RDF quads
+  helixdb:
+    url: http://localhost:8080         # live HelixDB, POST /v2/cypher
+    database: threat-graph
+
+gates:  # thresholds; baselines recorded in mitred/gates/baseline.json
+  max_fan_in: 12          # modules above this are hubs (blast radius)
+  max_fan_out: 10         # modules above this are over-coupled
+  max_cycle_length: 0     # 0 = any dependency cycle fails
+  min_surface_mapped: 1.0 # fraction of enumerated entry points with ATT&CK/CWE mapping
+  min_surface_test_covered: 0.0  # baseline; raise as tests land (recorded, not asserted)
+  max_unmapped_cwe_in_diff: 0
+
+outputs:
+  graph_json: graph/graph.json
+  heatmap_dir: heatmaps
+  reports_dir: reports

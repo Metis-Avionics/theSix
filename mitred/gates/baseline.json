@@ -1,0 +1,25 @@
+{
+ "critical_nodes": [],
+ "cycle_count": 0,
+ "db_unmapped": [
+  "db-helix-thesixentry",
+  "db-oxigraph-entry",
+  "db-redis-keys",
+  "db-sled-records"
+ ],
+ "entries_unmapped": [],
+ "hubs": [
+  "theSix::src::crate"
+ ],
+ "max_fan_in": 32,
+ "max_fan_out": 12,
+ "risky_cluster_count": 4,
+ "risky_clusters": [
+  "src::governor::bootstrap :: db-without-authz :: src::governor::bootstrap::a_missing_url_binds_nothing_and_is_not_an_error,src::governor::bootstrap::a_non_redis_url_is_a_configuration_error,src::governor::bootstrap::a_redis_url_passes_through_unmarked,src::governor::bootstrap::a_valkey_url_normalizes_to_what_the_client_parses,src::governor::bootstrap::an_absent_endpoint_reports_not_configured_with_no_rebinder,src::governor::bootstrap::an_empty_value_counts_as_absent,src::governor::bootstrap::an_unreachable_server_degrades_loudly_and_rebindably,src::governor::bootstrap::assemble_ladder,src::governor::bootstrap::detect_redis_endpoint,src::governor::bootstrap::empty,src::governor::bootstrap::normalize_url,src::governor::bootstrap::the_rebinder_refuses_every_rung_that_is_not_its_own,src::governor::bootstrap::the_scoped_spelling_beats_the_well_known_one,src::governor::bootstrap::with",
+  "src::telemetry|src::tier::backends::l6_postgres :: untested-entry :: src::telemetry::begin,src::tier::backends::l6_postgres::authorize_tenant_tx,src::tier::backends::l6_postgres::connect,src::tier::backends::l6_postgres::contains,src::tier::backends::l6_postgres::fail,src::tier::backends::l6_postgres::generation_of,src::tier::backends::l6_postgres::get,src::tier::backends::l6_postgres::now_millis,src::tier::backends::l6_postgres::read_authoritative,src::tier::backends::l6_postgres::read_row,src::tier::backends::l6_postgres::remove,src::tier::backends::l6_postgres::set,src::tier::backends::l6_postgres::succeed,src::tier::backends::l6_postgres::write_authoritative",
+  "src::tier::backends::l4_sled :: db-without-authz :: src::tier::backends::l4_sled::contains,src::tier::backends::l4_sled::fail,src::tier::backends::l4_sled::finish_mutation,src::tier::backends::l4_sled::get,src::tier::backends::l4_sled::remove,src::tier::backends::l4_sled::succeed",
+  "tests::capability :: db-without-authz :: tests::capability::capabilities_cover_every_rung,tests::capability::caps,tests::capability::default_build_reports_fallbacks_not_rich_backends,tests::capability::no_rung_claims_an_unimplemented_backend,tests::capability::nothing_claims_verified_durability_without_a_restart_test,tests::capability::only_the_authority_rung_claims_authority,tests::capability::operational_state_is_queryable_without_an_operation,tests::capability::the_persistent_rung_does_not_claim_persistence_by_default,tests::capability::unbound_is_reported_as_unbound_not_unavailable"
+ ],
+ "techniques_in_surface": 6,
+ "techniques_test_covered": 2
+}

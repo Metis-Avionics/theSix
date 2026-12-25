@@ -42,14 +42,25 @@ impl Toolchain {
         let which = |name: &str| which_bin(name);
         // A linker is only worth selecting if the matching linker driver is
         // actually present; setting `linker = clang` without clang installed
-        // turns every link into a confusing exec failure.
+        // turns every link into a confusing exec failure. Leo's toolchain
+        // direction is clang++ as the compiler driver, so `clang++` is an
+        // accepted fallback when plain `clang` is absent — either driver
+        // links the crate; the difference only matters for C++ libraries.
         let mold = which("mold");
-        let linker = if mold.is_some() { which("clang") } else { None };
+        let linker = if mold.is_some() {
+            which("clang").or_else(|| which("clang++"))
+        } else {
+            None
+        };
         Self {
             sccache: which("sccache"),
             linker,
             mold,
-            nextest: which("cargo-nextest").is_some() || which("cargo").is_some(),
+            // Honest probe: this used to OR in `cargo` itself, so the summary
+            // claimed "runner: nextest" on machines without cargo-nextest and
+            // every test gate then reported Unavailable instead of falling
+            // back to `cargo test` (audit 2026-12-19).
+            nextest: which("cargo-nextest").is_some(),
         }
     }
 
@@ -202,7 +213,7 @@ fn scrub_cargo_env(cmd: &mut Command) {
 /// print exactly what would be executed, which is the only way to review a
 /// 23-gate matrix without running it.
 #[must_use]
-pub fn argv_for(gate: &Gate, _toolchain: &Toolchain) -> Vec<String> {
+pub fn argv_for(gate: &Gate, toolchain: &Toolchain) -> Vec<String> {
     let mut cmd: Vec<String> = Vec::new();
     match gate.kind {
         GateKind::Tool | GateKind::Nightly => {
@@ -219,24 +230,47 @@ pub fn argv_for(gate: &Gate, _toolchain: &Toolchain) -> Vec<String> {
             cmd.extend(gate.features.iter().cloned());
         }
         GateKind::Test | GateKind::Slow => {
-            let mut inner = vec![
-                "cargo".to_string(),
-                "nextest".to_string(),
-                "run".to_string(),
-                // Keep going after a failing target so one run reports every
-                // broken layer rather than only the first.
-                "--no-fail-fast".to_string(),
-                "--hide-progress-bar".to_string(),
-            ];
+            // nextest when present (CI installs it; per-test processes), plain
+            // `cargo test` otherwise, so a machine without cargo-nextest still
+            // executes the battery instead of reporting every gate Unavailable.
+            // The special target `lib` is the src/ unit-test battery: it maps
+            // to `--lib`, not `--test lib` (no such integration target). It was
+            // claimed by no gate until 2026-12-19.
+            let mut inner = if toolchain.nextest {
+                vec![
+                    "cargo".to_string(),
+                    "nextest".to_string(),
+                    "run".to_string(),
+                    // Keep going after a failing target so one run reports every
+                    // broken layer rather than only the first.
+                    "--no-fail-fast".to_string(),
+                    "--hide-progress-bar".to_string(),
+                ]
+            } else {
+                vec![
+                    "cargo".to_string(),
+                    "test".to_string(),
+                    "--no-fail-fast".to_string(),
+                ]
+            };
             inner.extend(gate.features.iter().cloned());
             for t in &gate.targets {
-                inner.push("--test".to_string());
-                inner.push(t.clone());
+                if t == "lib" {
+                    inner.push("--lib".to_string());
+                } else {
+                    inner.push("--test".to_string());
+                    inner.push(t.clone());
+                }
             }
             if gate.kind == GateKind::Slow {
                 // `#[ignore]`d gates: opt in explicitly, and only these.
-                inner.push("--run-ignored".to_string());
-                inner.push("only".to_string());
+                if toolchain.nextest {
+                    inner.push("--run-ignored".to_string());
+                    inner.push("only".to_string());
+                } else {
+                    inner.push("--".to_string());
+                    inner.push("--ignored".to_string());
+                }
             }
             cmd = inner;
         }
@@ -284,9 +318,10 @@ pub fn run(gate: &Gate, opts: &RunOptions) -> GateResult {
     if opts.dry_run {
         return GateResult {
             name: gate.name.clone(),
-            outcome: Outcome::Passed,
+            // A dry run verified nothing: Unavailable (exit 3), not Passed.
+            outcome: Outcome::Unavailable,
             duration: Duration::ZERO,
-            detail: Some(format!("(dry run) {}", argv.join(" "))),
+            detail: Some(format!("(dry run, not executed) {}", argv.join(" "))),
         };
     }
 
@@ -742,7 +777,7 @@ struct BugEntry {
     id: String,
     title: String,
     status: String,
-    #[serde(default)]
+    // Required: a typo'd/missing key previously defaulted to non-blocking.
     blocks_merge: bool,
     /// Required for `status = "accepted-risk"`.
     #[serde(default)]
@@ -846,7 +881,15 @@ fn merge_readiness(
     }
 
     let mut blocking = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     for entry in &file.bug {
+        if !seen_ids.insert(entry.id.as_str()) {
+            blocking.push(format!("  {}  duplicate finding id", entry.id));
+        }
+        if !matches!(entry.status.as_str(), "open" | "resolved" | "accepted-risk") {
+            blocking.push(format!("  {}  unknown status {:?}", entry.id, entry.status));
+            continue;
+        }
         if !entry.blocks_merge {
             continue;
         }
@@ -967,6 +1010,23 @@ mod tests {
 
     /// The gate exists to fail. A test that only ever exercises the passing path
     /// would not notice if the check were removed entirely.
+    #[test]
+    fn failopen_missing_blocks_merge_is_unavailable_not_nonblocking() {
+        // Typo'd key: previously defaulted to blocks_merge=false.
+        let body = "[[bug]]\nid = \"B1\"\ntitle = \"t\"\nstatus = \"open\"\nblocks_merg = true\n";
+        assert_eq!(check_with(body, expected(0, 1)), Outcome::Unavailable);
+    }
+
+    #[test]
+    fn failopen_unknown_status_and_duplicate_id_fail_even_nonblocking() {
+        let body = format!(
+            "{}{}",
+            "[[bug]]\nid = \"B1\"\ntitle = \"t\"\nstatus = \"bogus\"\nblocks_merge = false\n",
+            "[[bug]]\nid = \"B1\"\ntitle = \"t\"\nstatus = \"resolved\"\nblocks_merge = false\nrationale = \"x\"\n"
+        );
+        assert_eq!(check(&body), Outcome::Failed);
+    }
+
     #[test]
     fn open_blocking_finding_fails() {
         assert_eq!(check(&blocking("B1", "open")), Outcome::Failed);
@@ -1587,6 +1647,70 @@ mod authorship_tests {
             super::normalise_key("Co-Authored-By"),
             "a different spelling is a different key; conflating them would widen the \
              rule beyond what the contract declares"
+        );
+    }
+
+    /// Unhappy path for the runner itself (2026-12-19): without cargo-nextest
+    /// the argv must fall back to `cargo test`, and the `lib` target must map
+    /// to `--lib`. Before this, the probe claimed nextest whenever cargo
+    /// existed, so every test gate reported Unavailable on such a machine and
+    /// the src/ unit battery was claimed by no gate at all.
+    #[test]
+    fn argv_falls_back_to_cargo_test_and_maps_lib() {
+        use crate::contract::{Gate, GateKind};
+        use std::collections::BTreeMap;
+        let gate = Gate {
+            name: "unit".to_string(),
+            kind: GateKind::Test,
+            command: Vec::new(),
+            args: Vec::new(),
+            targets: vec!["lib".to_string(), "integration".to_string()],
+            features: vec!["--all-features".to_string()],
+            env: BTreeMap::new(),
+            description: String::new(),
+        };
+        let no_nextest = Toolchain {
+            nextest: false,
+            ..Toolchain::default()
+        };
+        let argv = argv_for(&gate, &no_nextest);
+        assert_eq!(
+            argv,
+            [
+                "cargo",
+                "test",
+                "--no-fail-fast",
+                "--all-features",
+                "--lib",
+                "--test",
+                "integration"
+            ]
+        );
+        let with_nextest = Toolchain {
+            nextest: true,
+            ..Toolchain::default()
+        };
+        let argv = argv_for(&gate, &with_nextest);
+        assert!(argv.windows(2).any(|w| w == ["nextest", "run"]), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "--lib"), "{argv:?}");
+        assert!(
+            !argv.windows(2).any(|w| w == ["--test", "lib"]),
+            "lib must not be passed as an integration target: {argv:?}"
+        );
+        // Slow gates: ignored-only selection differs per runner.
+        let slow = Gate {
+            kind: GateKind::Slow,
+            ..gate
+        };
+        let argv = argv_for(&slow, &no_nextest);
+        assert!(
+            argv.windows(2).any(|w| w == ["--", "--ignored"]),
+            "{argv:?}"
+        );
+        let argv = argv_for(&slow, &with_nextest);
+        assert!(
+            argv.windows(2).any(|w| w == ["--run-ignored", "only"]),
+            "{argv:?}"
         );
     }
 }

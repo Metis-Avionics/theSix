@@ -42,6 +42,34 @@ cargo nextest run --all-features --test negative
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
+## Toolchain (Leo's direction, 2026-12-10)
+
+* **Compiler/linker:** clang++ as compiler, mold as linker. Wired by the
+  xtask runner, not by config: `xtask/src/gates.rs::Toolchain::probe`
+  selects them only when both binaries are present, via
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` and
+  `-Clink-arg=-fuse-ld=mold`. A checkout without them builds with the
+  system default. Do not hardcode a linker in `.cargo/config.toml` — it
+  cannot conditionalise, and a missing linker would break every build.
+* **LTO:** thin LTO for dev/test builds (`[profile.dev]`, inherited by
+  `[profile.test]`), fat LTO for publishing (`[profile.dist]`, inherits
+  `release` — named `dist` because `publish` is a reserved Cargo profile
+  name and `[profile.publish]` breaks every cargo command at manifest
+  parse time). The normal `release` profile stays thin LTO +
+  `codegen-units = 1`; nothing else about panic or codegen settings was
+  changed for this. Publishing builds use `--profile dist`.
+* **sccache:** `.cargo/config.toml` sets `rustc-wrapper = "sccache"`, and
+  sccache is installed by CI explicitly. Until it is installed locally,
+  every plain `cargo` command fails with "could not execute process
+  `sccache`"; the local workaround is
+  `cargo --config 'build.rustc-wrapper=""' ...`. Do not commit a config
+  removal — the wrapper is load-bearing in CI.
+* **cargo not on PATH:** in a fresh shell, use `$HOME/.cargo/bin/cargo`.
+* **Iterative work:** once `cargo-watch` is installed, prefer it over
+  one-shot batches so compiles happen incrementally as files change, e.g.
+  `cargo watch -x 'check --all-targets --all-features'` (with the
+  sccache workaround above until sccache lands).
+
 ## Gates (the contract is authoritative)
 
 > **ACTION REQUIRED AFTER THE 0.4.0 MERGE — `main` is not currently
@@ -276,6 +304,18 @@ registries. Use it rather than duplicating a manager builder.
   no longer satisfies it. The label is a claim by the test about itself, so a test
   that asserts the wrong thing while declaring the right clause is still possible
   -- mutation evidence in `bugs.toml` bounds that, not truth.
+
+### Threat mapping (`mitred`)
+
+A test that proves a security property carries a `/// mitred: <ATT&CK>, <CWE>, …`
+line in its doc comment (e.g. `/// mitred: T1005, CWE-200` on the tenant-isolation
+tests, `T1190, CWE-89` on the L6 authority tests, `T1190, CWE-943` on the L5
+graph-tier tests). The ids must exist in the pinned MITRE data — `mitred/`
+validates them against ATT&CK 20.1 / CAPEC 3.9 / CWE 5.0 — so a mapping is
+never invented. The `mitred/` directory holds the theSix-scoped attack
+surface (`surface.yaml`), the regression gates, and the CI wiring; see
+`mitred/README.md`. The full multi-repo graph (theSix + theDAF + daf-ts)
+lives in the mitred PoC, not here.
 
 ## Repository config
 

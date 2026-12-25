@@ -102,6 +102,15 @@ pub struct ControlEntry {
     /// changed, and forcing `Failed` threw away a good value because a later
     /// write did not land.
     intent_prev_state: std::sync::atomic::AtomicU8,
+    /// Whether a value has been committed for this entry and not since
+    /// invalidated/released/aborted-over. State alone cannot carry this:
+    /// `invalidate` sets `Absent`, but the next `acquire` overwrites that
+    /// with `InFlight` and a failed population overwrites it with
+    /// `Failed`, so a fallback that checks state at serve time cannot
+    /// tell invalidated residue from a committed resident copy. This
+    /// flag survives those transitions and is cleared only by the
+    /// operations that make resident bytes unservable.
+    resident_committed: std::sync::atomic::AtomicBool,
     /// Identity and placement, held separately. See `KeyAddress`.
     address: KeyAddress,
     notify: Arc<Notify>,
@@ -123,6 +132,7 @@ impl ControlEntry {
             intent_tier: std::sync::atomic::AtomicU8::new(0),
             intent_since_nanos: std::sync::atomic::AtomicU64::new(0),
             intent_prev_state: std::sync::atomic::AtomicU8::new(EntryStateAtomic::Absent as u8),
+            resident_committed: std::sync::atomic::AtomicBool::new(false),
             address,
             notify: Arc::new(Notify::new()),
         }
@@ -176,6 +186,16 @@ impl ControlEntry {
             .store(owner, std::sync::atomic::Ordering::Release);
     }
 
+    pub fn resident_committed(&self) -> bool {
+        self.resident_committed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_resident_committed(&self, committed: bool) {
+        self.resident_committed
+            .store(committed, std::sync::atomic::Ordering::Release);
+    }
+
     /// Monotonic anchor set at process start; used to encode `Instant` as
     /// nanoseconds since boot so timestamps round-trip without overflow.
     fn boot_anchor() -> Instant {
@@ -198,7 +218,9 @@ impl ControlEntry {
         if nanos == 0 {
             None
         } else {
-            Self::boot_anchor().checked_add(std::time::Duration::from_nanos(nanos))
+            // Stored as elapsed+1 so an instant exactly at the anchor is
+            // not the None sentinel.
+            Self::boot_anchor().checked_add(std::time::Duration::from_nanos(nanos - 1))
         }
     }
 
@@ -210,7 +232,7 @@ impl ControlEntry {
     }
 
     pub fn set_population_timestamp(&self, ts: Option<Instant>) {
-        let nanos = ts.map_or(0, Self::instant_to_nanos);
+        let nanos = ts.map_or(0, |t| Self::instant_to_nanos(t).saturating_add(1));
         self.population_timestamp
             .store(nanos, std::sync::atomic::Ordering::Release);
     }
@@ -315,7 +337,11 @@ impl ControlEntry {
     /// Expiry is derived from `population_timestamp` (the publish/populate
     /// time) plus this TTL, so no future `Instant` needs to be stored.
     pub fn set_ttl(&self, ttl: Option<std::time::Duration>) {
-        let nanos = ttl.map_or(0, |d| d.as_nanos() as u64);
+        // Some(0) must not encode as None (never-expire), and a huge TTL
+        // must saturate rather than wrap to a short one.
+        let nanos = ttl.map_or(0, |d| {
+            u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1)
+        });
         self.expiration_nanos
             .store(nanos, std::sync::atomic::Ordering::Release);
     }
@@ -432,6 +458,10 @@ pub struct ControlSnapshot {
     /// An outstanding commit intent, if any. Present only while the entry is
     /// `Prepared`.
     pub intent: Option<CommitIntent>,
+    /// A committed resident copy exists and has not been invalidated,
+    /// released, or aborted over. The fail-open fallback may serve only
+    /// when this is true (see `ControlEntry::resident_committed`).
+    pub resident_committed: bool,
     pub notify: Arc<Notify>,
 }
 
@@ -522,6 +552,14 @@ pub struct Cachelito {
     /// demand, so `no_cross_key_corruption` could only be asserted about the
     /// control plane, never demonstrated.
     placement: Placement,
+    /// Which rung is the system of record for the expiry sweep.
+    ///
+    /// L6 by default; set to L5 when the manager promotes L5 to authority
+    /// (`CacheManager::with_authority` propagates it). The sweep spares
+    /// whatever rung this names — a hard-coded L6 here would keep demoting
+    /// entries on a promoted L5, revalidating authority data a maintenance
+    /// pass must never touch.
+    authority_tier: TierId,
 }
 
 impl Cachelito {
@@ -543,7 +581,31 @@ impl Cachelito {
             shard_count,
             capacity_per_shard,
             placement: Placement::Default,
+            authority_tier: TierId::L6,
         }
+    }
+
+    /// The same control plane, sparing a different authority rung in its
+    /// expiry sweep. The manager propagates its configured authority here
+    /// through [`Self::set_authority`]; this builder is for direct
+    /// construction in tests.
+    #[must_use]
+    pub fn with_authority(mut self, authority: TierId) -> Self {
+        self.set_authority(authority);
+        self
+    }
+
+    /// Name the authority rung the expiry sweep must spare.
+    ///
+    /// Panics (debug and release, via `assert!`) on a rung that cannot be
+    /// authority: the sweep's sparing rule is load-bearing, and silently
+    /// accepting a cache rung here would demote authority entries.
+    pub fn set_authority(&mut self, authority: TierId) {
+        assert!(
+            authority.is_authority_candidate(),
+            "authority must be an authority candidate (L5 or L6); {authority} is a cache rung"
+        );
+        self.authority_tier = authority;
     }
 
     /// The same control plane, addressing keys with a different placement
@@ -583,6 +645,7 @@ impl Cachelito {
             expired: entry.is_expired(),
             last_error: entry.last_error(),
             intent: entry.intent(),
+            resident_committed: entry.resident_committed(),
             notify: entry.notify_clone(),
         }
     }
@@ -710,8 +773,14 @@ impl Cachelito {
         if expected_generation.is_stale(current_gen) || expected_generation.0 != current_gen.0 {
             return Err(CacheError::StaleGeneration);
         }
+        // Only a population in flight may publish; publishing an Absent/
+        // Failed/Prepared entry would fabricate Ready with no owner.
+        if entry.state() != EntryState::InFlight || !entry.is_population_owner() {
+            return Err(CacheError::StaleGeneration);
+        }
 
         entry.set_state(EntryState::Ready);
+        entry.set_resident_committed(true);
         entry.set_tier(tier);
         entry.set_ttl(ttl);
         entry.set_last_error(None);
@@ -759,6 +828,7 @@ impl Cachelito {
 
         entry.increment_generation();
         entry.set_state(EntryState::Absent);
+        entry.set_resident_committed(false);
         entry.set_population_owner(false);
         entry.set_population_timestamp(None);
         entry.set_ttl(None);
@@ -780,6 +850,7 @@ impl Cachelito {
 
         entry.increment_generation();
         entry.set_state(EntryState::Absent);
+        entry.set_resident_committed(false);
         entry.set_population_owner(false);
         entry.set_population_timestamp(None);
         entry.set_ttl(None);
@@ -790,7 +861,9 @@ impl Cachelito {
     }
 
     pub fn health(&self, _key: &[u8]) -> Result<TierHealth, CacheError> {
-        Ok(TierHealth::default())
+        // The control plane stores no per-key health; reporting the healthy
+        // default was mock success. Tier health lives in TierRegistry.
+        Err(CacheError::ConfigurationError)
     }
 
     pub fn set_generation(&self, key: &[u8], generation: Generation) -> Result<(), CacheError> {
@@ -834,7 +907,7 @@ impl Cachelito {
     }
 
     pub fn update_tier_health(&self, _key: &[u8], _health: TierHealth) -> Result<(), CacheError> {
-        Ok(())
+        Err(CacheError::ConfigurationError)
     }
 
     /// Observe an entry without claiming it.
@@ -867,6 +940,7 @@ impl Cachelito {
                 expired: false,
                 last_error: None,
                 intent: None,
+                resident_committed: false,
                 notify: Arc::new(Notify::new()),
             });
         };
@@ -965,6 +1039,7 @@ impl Cachelito {
             return Ok(false);
         }
         entry.set_state(EntryState::Failed);
+        entry.set_resident_committed(false);
         entry.increment_generation();
         entry.set_population_owner(false);
         // Deliberately NOT clear_intent(): see the doc comment.
@@ -997,6 +1072,7 @@ impl Cachelito {
 
         entry.increment_generation();
         entry.set_state(EntryState::Stale);
+        entry.set_resident_committed(false);
         entry.notify();
         Ok(true)
     }
@@ -1078,11 +1154,23 @@ impl Cachelito {
         if token.expired_by(entry.generation()) || entry.state() != EntryState::Prepared {
             return Err(CacheError::StaleGeneration);
         }
+        // The token must match the recorded intent exactly, and name a real
+        // rung: a forged/mismatched token previously committed Ready while
+        // silently keeping the old tier.
+        let Some(tier) = TierId::from_index(token.target_tier.0) else {
+            return Err(CacheError::ConfigurationError);
+        };
+        match entry.intent() {
+            Some(intent)
+                if intent.generation == token.generation
+                    && intent.kind == token.kind
+                    && intent.target_tier == token.target_tier => {}
+            _ => return Err(CacheError::StaleGeneration),
+        }
 
         entry.set_state(EntryState::Ready);
-        if let Some(tier) = TierId::from_index(token.target_tier.0) {
-            entry.set_tier(tier);
-        }
+        entry.set_resident_committed(true);
+        entry.set_tier(tier);
         entry.set_ttl(ttl);
         entry.set_intent_prev_state(EntryState::Ready);
         entry.set_population_owner(false);
@@ -1177,6 +1265,15 @@ impl Cachelito {
         if entry.state() != EntryState::Prepared {
             return Ok(());
         }
+        // A token that does not match the recorded intent must not abort
+        // another writer's intent.
+        match entry.intent() {
+            Some(intent)
+                if intent.generation == token.generation
+                    && intent.kind == token.kind
+                    && intent.target_tier == token.target_tier => {}
+            _ => return Err(CacheError::StaleGeneration),
+        }
 
         if proven_clean {
             // Restore the interrupted state rather than forcing `Failed`.
@@ -1202,6 +1299,7 @@ impl Cachelito {
             // That is what this function's old doc comment claimed it did; it did
             // not, and nothing else invalidated what landed.
             entry.set_state(EntryState::Failed);
+            entry.set_resident_committed(false);
             entry.increment_generation();
         }
         entry.set_population_owner(false);
@@ -1283,7 +1381,7 @@ impl Cachelito {
                 continue;
             };
             for entry in guard.entries.iter_mut().flatten() {
-                if entry.tier().is_authority_rung() {
+                if entry.tier().is_authority_rung_for(self.authority_tier) {
                     continue;
                 }
                 if entry.state() == EntryState::Ready && entry.is_expired() {
@@ -1360,6 +1458,7 @@ impl Cachelito {
         // write's residue readable — the entry went back to `Ready` over a rung
         // nobody had cleaned. `Failed` is not served, so the next read repopulates.
         entry.set_state(EntryState::Failed);
+        entry.set_resident_committed(false);
         entry.increment_generation();
         entry.set_population_owner(false);
         entry.clear_intent();
@@ -1622,5 +1721,36 @@ mod tests {
 
         // Idempotent: a second pass finds nothing left to do.
         assert_eq!(cachelito.sweep_expired(), 0);
+    }
+    #[test]
+    fn failopen_mismatched_token_cannot_commit_or_abort() {
+        let c = Cachelito::new();
+        let token = c
+            .prepare(b"k", None, TierId::L1, IntentKind::Write)
+            .expect("prepare");
+        let mut forged = token;
+        forged.target_tier = crate::entry::TierIdLite::new(99);
+        assert!(c.commit(&forged, None).is_err());
+        assert!(c.abort(&forged, CacheError::Cancelled).is_err());
+        // Real token still works; entry was not disturbed by the forgery.
+        c.commit(&token, None).expect("real commit");
+        assert_eq!(c.peek(b"k").expect("peek").state, EntryState::Ready);
+    }
+
+    #[test]
+    fn failopen_zero_ttl_is_not_never_expire() {
+        let c = Cachelito::new();
+        let snap = c.acquire(b"z", TierId::L0).expect("acquire");
+        assert!(snap.population_owner);
+        c.publish(
+            b"z",
+            snap.generation,
+            TierId::L0,
+            Some(std::time::Duration::ZERO),
+        )
+        .expect("publish");
+        let after = c.peek(b"z").expect("peek");
+        assert_eq!(after.ttl, Some(std::time::Duration::from_nanos(1)));
+        assert!(after.expired);
     }
 }

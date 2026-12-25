@@ -1,3 +1,15 @@
+# Toolchain direction (Leo, 2026-12-10): clang++ as compiler, mold as linker,
+# thin LTO for dev/test builds, fat LTO for publishing. The clang/mold half
+# lives in the xtask runner (`xtask/src/gates.rs::Toolchain::probe`), not
+# here: it sets the linker and `-fuse-ld=mold` via environment only when both
+# binaries are actually present, so a checkout without them still builds
+# with the system default instead of failing on a missing linker. The LTO
+# half lives in Cargo.toml profiles (`[profile.dev]` thin, `[profile.dist]`
+# fat — named `dist`, not `publish`: `publish` is a reserved Cargo profile
+# name and a `[profile.publish]` section breaks every cargo command at
+# manifest parse time). Do not hardcode a linker here — this file cannot
+# conditionalise, and a missing linker would break every build.
+#
 # Build configuration for theSix.
 #
 # sccache is used as the rustc wrapper. The verification matrix builds the crate

@@ -63,14 +63,61 @@ impl TierId {
 
     /// Whether this rung is the configured authority.
     ///
-    /// Reads the same constant the contract's `[authority.l6]` names. Authority
-    /// is a configured role, not something inferred from a tier's position — the
+    /// Reads the same constant the contract's `[authority.l6]` names — the
+    /// *default* configuration, in which L6 is authority. It cannot know a
+    /// runtime promotion: a manager configured with L5 as authority must use
+    /// [`Self::is_authority_rung_for`] with its own configured rung, and
+    /// [`Self::is_authority_candidate`] for the admission check. The
     /// distinction matters because the previous code compared against
     /// `TierId::L6` in three places by two different mechanisms, one of which
     /// indexed the caller's tier vector and so misfired on a reordered vec.
     #[must_use]
     pub const fn is_authority_rung(self) -> bool {
         self.as_usize() == AUTHORITY_RUNG_INDEX
+    }
+
+    /// Whether this rung may be configured as authority at all.
+    ///
+    /// Only L5 (promoted, when Postgres is not needed) and L6 (the default)
+    /// are candidates. A cache rung can never be authority: making one so is
+    /// how a fallback ends up serving as the system of record.
+    #[must_use]
+    pub const fn is_authority_candidate(self) -> bool {
+        matches!(self, TierId::L5 | TierId::L6)
+    }
+
+    /// Whether this rung is the authority rung *under a given configuration*.
+    ///
+    /// The runtime form of [`Self::is_authority_rung`]: pass the authority
+    /// rung the manager (or control plane) was configured with, not the
+    /// default. When L5 is promoted, L5 — not L6 — is authority, and L6 is
+    /// simply unbound.
+    #[must_use]
+    pub const fn is_authority_rung_for(self, authority: TierId) -> bool {
+        self.as_usize() == authority.as_usize()
+    }
+
+    /// Whether this rung is a cache rung under a given ladder bound.
+    ///
+    /// The runtime form of [`Self::is_cache_rung`]: when L5 is authority
+    /// the bound is L4, so L5 is no longer a cache rung even though the
+    /// default bound would include it.
+    #[must_use]
+    pub const fn is_cache_rung_under(self, last_cache: TierId) -> bool {
+        self.as_usize() <= last_cache.as_usize()
+    }
+
+    /// The last cache rung for an authority configuration: the rung directly
+    /// below the authority rung. L6 authority → L5; L5 authority → L4.
+    #[must_use]
+    pub const fn last_cache_for(authority: TierId) -> TierId {
+        match authority.as_usize() {
+            0 => TierId::L0,
+            n => match Self::from_usize(n - 1) {
+                Some(tier) => tier,
+                None => TierId::L5,
+            },
+        }
     }
 
     /// The discriminant, for storage in a fixed-size record.
@@ -99,9 +146,17 @@ impl TierId {
     /// spelling of the same bound.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let rest = s.strip_prefix('L')?;
-        let idx: usize = rest.parse().ok()?;
-        Self::from_usize(idx)
+        // Exact spelling only: "L03"/"L+3" are not rung names.
+        match s {
+            "L0" => Some(TierId::L0),
+            "L1" => Some(TierId::L1),
+            "L2" => Some(TierId::L2),
+            "L3" => Some(TierId::L3),
+            "L4" => Some(TierId::L4),
+            "L5" => Some(TierId::L5),
+            "L6" => Some(TierId::L6),
+            _ => None,
+        }
     }
 }
 
@@ -167,8 +222,7 @@ impl TierRegistry {
     pub fn tier_health(&self, tier: TierId) -> TierHealth {
         self.health[tier.as_usize()]
             .read()
-            .map(|h| h.clone())
-            .unwrap_or_default()
+            .map_or_else(|_| TierHealth::poisoned(), |h| h.clone())
     }
 
     /// Record a failure against a tier; increments the consecutive-failure
@@ -198,7 +252,8 @@ impl TierRegistry {
 
     pub fn try_fallback_tier(&self, exclude: TierId) -> Option<TierId> {
         for &tier in &self.tiers {
-            if tier == exclude {
+            // Never offer the authority rung as a fallback.
+            if tier == exclude || !tier.is_cache_rung() {
                 continue;
             }
             if !self.is_circuit_open(tier) {
@@ -233,3 +288,19 @@ pub mod tier_trait;
 
 pub use hot_rung::HotRungTier;
 pub use tier_trait::{BackendKind, CacheTier, TierHealth};
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    #[test]
+    fn failopen_registry_fallback_never_offers_authority() {
+        let reg = TierRegistry::new();
+        for exclude in TierId::ALL {
+            assert_ne!(reg.try_fallback_tier(exclude), Some(TierId::L6));
+        }
+        assert_eq!(TierId::parse("L03"), None);
+        assert_eq!(TierId::parse("L+3"), None);
+        assert_eq!(TierId::parse("L3"), Some(TierId::L3));
+    }
+}

@@ -22,6 +22,8 @@ use crate::tier::TierId;
 pub enum BackendKind {
     /// A real in-memory tier (L0-L2), doing its declared job.
     InMemory,
+    /// L1's bounded least-recently-used tier.
+    Lru,
     /// A working stand-in standing in for a richer tier. Not durable, not shared.
     InMemoryFallback,
     Moka,
@@ -43,9 +45,10 @@ impl BackendKind {
     /// Whether code for this backend exists anywhere in this crate.
     ///
     /// This replaces the old `is_native()`, which answered `true` for `Moka`,
-    /// `RocksDb`, `Postgres`, `Neo4j` and `Helix` — five backends the crate does
-    /// not contain. A consumer reading `is_native() == true` for Postgres was
-    /// told a store was durable and shared when nothing was even compiled in.
+    /// `RocksDb`, `Postgres`, `Neo4j` and `Helix` — backends the crate did not
+    /// contain at the time. `Moka`, `Postgres` and `Helix` have since gained
+    /// real, feature-gated implementations; `RocksDb` and `Neo4j` still have
+    /// none, so a consumer reading `true` for them would still be lied to.
     ///
     /// This answers "is there code", not "is it bound right now": a
     /// feature-gated backend reports `true` here whether or not its feature is
@@ -57,9 +60,13 @@ impl BackendKind {
         matches!(
             self,
             Self::InMemory
+                | Self::Lru
                 | Self::InMemoryFallback
+                | Self::Moka
                 | Self::Redis
                 | Self::Sled
+                | Self::Postgres
+                | Self::Helix
                 | Self::Oxigraph
                 | Self::Origin
                 | Self::Test
@@ -90,6 +97,7 @@ impl std::fmt::Display for BackendKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Self::InMemory => "in-memory",
+            Self::Lru => "lru",
             Self::InMemoryFallback => "in-memory-fallback",
             Self::Moka => "moka",
             Self::Redis => "redis",
@@ -250,6 +258,19 @@ impl Default for TierHealth {
 }
 
 impl TierHealth {
+    /// Health reported when the health lock itself is poisoned: maximally
+    /// unhealthy, never the healthy default. A poisoned lock masking itself
+    /// as `TierHealth::default()` is fail-open circuit-breaker reporting.
+    #[must_use]
+    pub fn poisoned() -> Self {
+        TierHealth {
+            consecutive_failures: u64::MAX,
+            last_failure_timestamp: None,
+            health_score: 0.0,
+            availability: 0.0,
+        }
+    }
+
     pub fn healthy(&self) -> bool {
         self.consecutive_failures == 0
     }

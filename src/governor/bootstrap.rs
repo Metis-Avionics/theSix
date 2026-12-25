@@ -279,7 +279,14 @@ where
 {
     let mut tiers = tiers;
     let mut hot_rungs = Vec::new();
-    if let Ok(backend) = crate::tier::backends::L3RedisBackend::<V>::connect(&detected.normalized) {
+    // A ConfigurationError (remote plaintext, rediss://, malformed) is a
+    // refusal, not a degradation: degrading it to memory hid a transport
+    // policy violation behind a report. Only unavailability degrades.
+    let connect = crate::tier::backends::L3RedisBackend::<V>::connect(&detected.normalized);
+    if let Err(crate::error::CacheError::ConfigurationError) = connect {
+        return Err(crate::error::CacheError::ConfigurationError);
+    }
+    if let Ok(backend) = connect {
         let hot = Arc::new(HotRungTier::new(
             crate::tier::TierId::L3,
             Arc::new(backend) as Arc<dyn CacheTier<V>>,
@@ -507,6 +514,20 @@ mod tests {
             rebinder(crate::tier::TierId::L6)
                 .expect("declines cleanly")
                 .is_none()
+        );
+    }
+    #[cfg(feature = "redis")]
+    #[test]
+    fn failopen_remote_plaintext_redis_is_refused_not_degraded() {
+        let env = empty().with(ENV_REDIS_URL, "redis://redis.internal:6379/");
+        assert_eq!(
+            assemble_ladder::<Vec<u8>>(&env).map(|_| ()),
+            Err(crate::error::CacheError::ConfigurationError)
+        );
+        let env = empty().with(ENV_REDIS_URL, "rediss://127.0.0.1:6379/");
+        assert_eq!(
+            assemble_ladder::<Vec<u8>>(&env).map(|_| ()),
+            Err(crate::error::CacheError::ConfigurationError)
         );
     }
 }

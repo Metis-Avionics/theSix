@@ -144,6 +144,8 @@ struct GateOrder {
 struct ContractGate {
     name: String,
     kind: String,
+    #[serde(default)]
+    targets: Vec<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1031,5 +1033,63 @@ fn every_adversarial_layer_is_enabled_and_bound_to_a_target() {
         "expected a mix of target-bound and gate-bound adversarial layers, got \
          {target_bound} of {}",
         declared.len()
+    );
+}
+
+/// Anti-orphan (2026-12-19 unhappy-path audit): the layer checks above only
+/// prove declared layers are bound. They cannot see a test target that exists
+/// on disk but is declared nowhere — which is how `tests/tls_tests.rs` (TLS
+/// 1.3 wire proof) and the entire src/ unit battery (89 tests) executed in no
+/// gate and no CI job while `tests_all_targets` read true. Scan the checkout:
+/// every on-disk target must be claimed by a gate, and some gate must claim
+/// the `lib` unit battery.
+#[test]
+fn every_test_target_on_disk_is_claimed_by_a_gate() {
+    testkit::proves!("verification.required.tests_all_targets");
+    let c = contract();
+    let claimed: BTreeSet<&str> = c
+        .verification
+        .gate
+        .iter()
+        .flat_map(|g| g.targets.iter().map(String::as_str))
+        .collect();
+    assert!(
+        claimed.contains("lib"),
+        "no gate claims the `lib` target; the src/ unit tests execute nowhere"
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut on_disk = Vec::new();
+    for entry in std::fs::read_dir(&root).expect("tests/ must be readable") {
+        let path = entry.expect("tests/ entry").path();
+        if path.is_dir() {
+            if path.join("main.rs").is_file() {
+                on_disk.push(
+                    path.file_name()
+                        .expect("dir name")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            on_disk.push(
+                path.file_stem()
+                    .expect("file stem")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    assert!(
+        !on_disk.is_empty(),
+        "scan found no test targets; it is vacuous"
+    );
+    let orphans: Vec<&String> = on_disk
+        .iter()
+        .filter(|t| !claimed.contains(t.as_str()))
+        .collect();
+    assert!(
+        orphans.is_empty(),
+        "test targets exist on disk but no gate runs them: {orphans:?}; \
+         unexecuted coverage is a gap, not coverage"
     );
 }

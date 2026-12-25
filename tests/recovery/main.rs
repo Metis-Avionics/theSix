@@ -169,7 +169,7 @@ async fn one_failing_rung_does_not_cascade() {
     let (tiers, tallies) = testkit::record_all(vec![
         bad_tier,
         Arc::new(L1Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
-        Arc::new(L1Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
+        Arc::new(thesix::L2Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
     ]);
     let m = testkit::manager_from_parts(
         DefaultPolicy,

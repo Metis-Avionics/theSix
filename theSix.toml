@@ -215,15 +215,32 @@ explicit = true
 inferred_from_tier_number = false
 fallback_may_be_authoritative = false
 authority_loss_must_be_observable = true
+# The default authority rung is L6 (Postgres). L5 may be promoted to authority
+# instead, when Postgres is not needed: see [authority.l5]. Promotion is a
+# runtime configuration (`CacheManager::with_authority(TierId::L5)`), not a
+# second default — the ladder bound in [architecture] and [authority.l6]
+# describe the default L6-authority configuration, and the L5-authority
+# configuration's bound is L4, declared in [authority.l5].
 
 [authority.l6]
 role = "authority"
-implementation = "policy-defined"
+implementation = "sqlx-postgres"
 durability_required = true
 # The ladder bound. Every rung-scanning path -- policy selection, promotion,
 # demotion, and the fail-open fallback scan -- is bounded by this, so a
 # fallback rung can never surface authority data or be handed authority.
 last_cache_rung = "L5"
+
+# L5 promoted to authority. Opt-in only: `with_authority(TierId::L5)`.
+# When L5 is authority, L5 leaves the cache ladder and the last cache rung
+# becomes L4, so promotion/demotion, fallback and the governor's planning all
+# stop one rung earlier. The L5 backend in that configuration is the HelixDB /
+# Oxigraph tier bound at L5, reporting AUTHORITATIVE only via the manager's
+# capability stamping, never from the tier itself.
+[authority.l5]
+role = "authority-if-promoted"
+promotable_to_authority = true
+last_cache_rung = "L4"
 
 # ---------------------------------------------------------------------------
 # CAPABILITIES
@@ -235,11 +252,12 @@ operation_failure_must_not_be_primary_discovery_mechanism = true
 # An unbound rung and an unavailable rung are different facts. `tier_for` must
 # not silently substitute another rung for an unbound one.
 unbound_rung_is_substituted = false
-# `CacheTier::eviction_candidate` is a default method returning `None`, so the crate
-# ships no eviction policy and every tier nominates under its own rule. Read this as
-# "safe eviction mechanics", never as "theSix implements LRU" -- a user expecting a
-# policy here would find none. The in-tree stub's rotating cursor is that tier's
-# policy, not a crate default.
+# `CacheTier::eviction_candidate` is a default method returning `None`, so the
+# crate ships no eviction policy as a *default* and every tier nominates under
+# its own rule. L1 now implements real LRU (the `lru` crate, bounded, with the
+# least-recently-used entry as its nominee); L2's eviction is owned by Moka
+# internally and nominates nothing. Read this as "safe eviction mechanics with
+# tier-defined policy", never as "every tier evicts the same way".
 eviction_policy_is_tier_defined = true
 
 [capabilities.states]
@@ -386,7 +404,7 @@ security = ["security"]
 performance = ["performance"]
 soak = ["soak"]
 contract = ["contract"]
-backends = ["backends", "oxigraph_backend"]
+backends = ["backends", "oxigraph_backend", "tls_tests"]
 autonomy = ["autonomy"]
 
 [testing.negative]
@@ -714,6 +732,7 @@ order = [
     "deny",
     "machete",
     "package",
+    "mitred",
     "performance",
     "soak",
     "fuzz",
@@ -789,9 +808,9 @@ description = "Documentation must build; a broken intra-doc link is a broken pro
 [[verification.gate]]
 name = "unit"
 kind = "test"
-targets = ["integration", "hierarchy", "policy", "stampede"]
+targets = ["lib", "integration", "hierarchy", "policy", "stampede"]
 features = ["--all-features"]
-description = "Core continuity behaviour: round-trips, TTL, generation rejection, single-flight, policy."
+description = "Core continuity behaviour: round-trips, TTL, generation rejection, single-flight, policy. `lib` is the src/ unit-test battery (89 tests at audit 2026-12-19: tls_policy, integrity, hot_rung, l1/l2, sled/oxigraph/postgres backends); it was claimed by no gate until then, so tests_all_targets was asserted but not executed for it."
 
 [[verification.gate]]
 name = "negative"
@@ -860,9 +879,9 @@ description = "Negative cross-tenant and cross-key access; no payload in errors 
 [[verification.gate]]
 name = "backends"
 kind = "test"
-targets = ["backends", "oxigraph_backend"]
+targets = ["backends", "oxigraph_backend", "tls_tests"]
 features = ["--all-features"]
-description = "Real backends behind feature gates."
+description = "Real backends behind feature gates, including tls_tests (TLS 1.3 + X25519MLKEM768 wire proof, https-to-plaintext fail-closed; live L6 leg skips loudly without THESIX_PG_TLS_URL). tls_tests was in no layer or gate until 2026-12-19."
 
 [[verification.gate]]
 name = "autonomy"
@@ -893,6 +912,12 @@ name = "package"
 kind = "tool"
 command = ["cargo", "package", "--allow-dirty", "--no-verify"]
 description = "Packaging manifest. --no-verify skips the rebuild here; CI runs it separately with verification."
+
+[[verification.gate]]
+name = "mitred"
+kind = "tool"
+command = ["mitred/run-mitred.sh"]
+description = "mitred PoC threat-graph gates (theSix scope): every surface entry mapped to a real ATT&CK/CAPEC/CWE id and a real test, no new unmapped DB element, no new hub/critical node/cycle, no fan-in/fan-out growth, no new risky AST cluster, technique test coverage not below baseline. The Rust mitred will replace this PoC gate with the native implementation; until then this is the gate that fails the build. Scanner gates (SQLMap/ZAP/Nuclei) do not run here — theSix has no HTTP listener for them to scan; they belong to theDAF's gate."
 
 [[verification.gate]]
 name = "performance"
@@ -959,7 +984,7 @@ description = "Fails while any `blocks_merge` finding in bugs.toml is open. A fi
 # ---------------------------------------------------------------------------
 # CI coverage.
 #
-# The 26 gates above are the mandatory set. This section declares how GitHub
+# The 28 gates above are the mandatory set. This section declares how GitHub
 # Actions executes them, because a gate that no CI job runs is a gate that only
 # the maintainer's machine verifies — and the previous revision of this workflow
 # had five of them (`fmt`, `xtask_unit`, `deny`, `machete`, `fuzz`) executing
@@ -1036,6 +1061,11 @@ covers = ["deny", "machete"]
 job = "package"
 check_name = "Package + publish dry run"
 covers = ["package"]
+
+[[verification.ci_job]]
+job = "mitred"
+check_name = "mitred PoC gates (threat-graph)"
+covers = ["mitred"]
 
 [[verification.ci_job]]
 job = "fuzz"

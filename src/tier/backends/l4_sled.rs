@@ -51,7 +51,9 @@ impl<V> std::fmt::Debug for L4SledBackend<V> {
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(NO_EXPIRY, |d| d.as_millis() as u64)
+        .map_or(u64::MAX, |d| {
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 impl<V: ByteValue> L4SledBackend<V> {
@@ -149,7 +151,7 @@ impl<V: ByteValue> CacheTier<V> for L4SledBackend<V> {
             crate::capability::CapabilityFlags::PERSISTENT
                 | crate::capability::CapabilityFlags::BLOCKING_IO
                 | crate::capability::CapabilityFlags::ATOMIC_WRITE_OR_ERROR,
-            crate::capability::OperationalState::Healthy,
+            crate::capability::OperationalState::from_failures(self.health().consecutive_failures),
             crate::capability::DurabilityClass::Delegated,
         )
     }
@@ -193,7 +195,9 @@ impl<V: ByteValue> CacheTier<V> for L4SledBackend<V> {
     ) -> Result<(), CacheError> {
         let payload = value.encode_bytes()?;
         let deadline = ttl.map_or(NO_EXPIRY, |t| {
-            now_millis().saturating_add(t.as_millis() as u64)
+            now_millis()
+                .saturating_add(u64::try_from(t.as_millis()).unwrap_or(u64::MAX))
+                .max(1)
         });
         let mut record = Vec::with_capacity(PREFIX_LEN + payload.len());
         record.extend_from_slice(&deadline.to_le_bytes());
@@ -233,7 +237,7 @@ impl<V: ByteValue> CacheTier<V> for L4SledBackend<V> {
     fn health(&self) -> TierHealth {
         self.health
             .lock()
-            .map_or_else(|_| TierHealth::default(), |h| h.clone())
+            .map_or_else(|_| TierHealth::poisoned(), |h| h.clone())
     }
 
     fn tier_id(&self) -> TierId {
