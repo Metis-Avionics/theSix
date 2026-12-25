@@ -22,6 +22,7 @@ fn mgr() -> Arc<CacheManager<String, String, DefaultPolicy>> {
 // ---------------------------------------------------------------------------
 
 /// Two tenants using the same key must not see each other's value.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn tenants_do_not_share_entries() {
     let m = mgr();
@@ -39,6 +40,7 @@ async fn tenants_do_not_share_entries() {
 }
 
 /// Bob writing the same key must not overwrite alice's.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn one_tenant_cannot_overwrite_another() {
     testkit::proves!("cia.confidentiality.cross_tenant_access");
@@ -70,6 +72,7 @@ async fn one_tenant_cannot_overwrite_another() {
 
 /// An invalidation must not cross tenants either: bob invalidating a key he does
 /// not own must not evict alice's copy.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn invalidation_does_not_cross_tenants() {
     let m = mgr();
@@ -93,6 +96,7 @@ async fn invalidation_does_not_cross_tenants() {
 
 /// The framing must survive the concatenation ambiguity: tenants `ab`/`c` and
 /// `a`/`bc` must not collide.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn tenant_framing_is_unambiguous() {
     let m = mgr();
@@ -126,6 +130,7 @@ async fn tenant_framing_is_unambiguous() {
 }
 
 /// Distinct keys within one tenant must not interfere.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn keys_within_a_tenant_are_isolated() {
     testkit::proves!("cia.confidentiality.cross_key_data_exposure");
@@ -150,6 +155,7 @@ async fn keys_within_a_tenant_are_isolated() {
 
 /// The control plane must hold tenant-framed keys too, or a `peek` on one
 /// tenant's bytes could observe another's entry state.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn the_control_plane_partitions_by_tenant() {
     let cachelito = Cachelito::new();
@@ -178,6 +184,7 @@ async fn the_control_plane_partitions_by_tenant() {
 // ---------------------------------------------------------------------------
 
 /// No error's `Display` may contain a payload or a key.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn errors_carry_no_payload_or_key() {
     testkit::proves!("cia.confidentiality.payload_in_error_messages");
@@ -209,7 +216,7 @@ async fn errors_carry_no_payload_or_key() {
     // caller would actually receive.
     let ckey = format!("orders/{secret}");
     let thief = testkit::ThiefTier::wrap(
-        Arc::new(thesix::L0Stub::<String>::new()) as Arc<dyn thesix::CacheTier<String>>,
+        Arc::new(thesix::L1Stub::<String>::new()) as Arc<dyn thesix::CacheTier<String>>,
         &ckey,
     );
     let cm = testkit::manager_from_tiers(
@@ -241,6 +248,7 @@ async fn errors_carry_no_payload_or_key() {
 }
 
 /// Telemetry must identify a key without revealing it, and never carry a value.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn telemetry_carries_no_payload_and_no_key() {
     testkit::proves!("cia.confidentiality.payload_in_telemetry");
@@ -364,6 +372,7 @@ fn key_identity_is_not_reversible_by_construction() {
 
 /// A damaged stored value must be refused rather than served, through the whole
 /// stack rather than only at the stub.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn a_corrupt_value_is_never_served() {
     testkit::proves!("cia.integrity.silent_corruption");
@@ -405,6 +414,7 @@ async fn a_corrupt_value_is_never_served() {
 }
 
 /// Two keys whose *placement* collides must not alias.
+/// mitred: T1005, CWE-200
 #[test]
 fn colliding_keys_do_not_alias() {
     use thesix::Placement;
@@ -482,6 +492,7 @@ async fn a_stale_generation_is_rejected() {
 }
 
 /// Anonymous callers must not read anything.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn anonymous_callers_are_refused_before_any_state_is_touched() {
     let m = mgr();
@@ -513,6 +524,7 @@ async fn anonymous_callers_are_refused_before_any_state_is_touched() {
 
 /// An unauthenticated probe must not have created a control-plane slot under the
 /// tenant's key.
+/// mitred: T1005, CWE-200
 #[tokio::test]
 async fn a_refused_request_leaves_no_residue() {
     let m = mgr();
@@ -584,6 +596,7 @@ fn denial_and_failure_are_distinguishable_in_telemetry() {
 }
 
 /// A poisoned shard must not become readable through the public API.
+/// mitred: T1005, CWE-200
 #[test]
 fn a_poisoned_shard_is_not_reachable() {
     let m = mgr();

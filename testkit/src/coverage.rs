@@ -655,6 +655,18 @@ pub const INVARIANT_PROOFS: &[(&str, &str)] = &[
         "tests/contract/main.rs::authority_rung_is_the_one_past_the_ladder",
     ),
     (
+        "authority.l5.last_cache_rung",
+        "tests/l6_authority.rs::l5_authority_ladder_stops_at_l4",
+    ),
+    (
+        "authority.l5.promotable_to_authority",
+        "tests/l6_authority.rs::l5_authority_is_never_blind_written_or_invalidated",
+    ),
+    (
+        "authority.l5.role",
+        "tests/l6_authority.rs::l5_can_be_promoted_to_authority",
+    ),
+    (
         "capabilities.model.durability_axis",
         "tests/contract/main.rs::capability_state_is_explicit",
     ),

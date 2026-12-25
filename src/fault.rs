@@ -221,7 +221,7 @@ impl DeterministicRng {
 
     /// Uniform-ish index into `len` items. `len` must be non-zero.
     pub fn below(&mut self, len: usize) -> usize {
-        debug_assert!(len > 0, "below(0) would be a division by zero");
+        assert!(len > 0, "below(0) would be a division by zero");
         (self.next_u64() % len as u64) as usize
     }
 }
@@ -317,7 +317,7 @@ impl FaultPlan {
     /// window is spent.
     #[must_use]
     pub fn push_after_n(mut self, op: OpKind, class: FaultClass, n: u64) -> Self {
-        debug_assert!(
+        assert!(
             class.is_scheduled_failure(),
             "{} is not an error a scheduled failure can produce",
             class.as_str()

@@ -87,7 +87,7 @@ impl<V: ByteValue> CacheTier<V> for L5OriginBackend<V> {
             BackendKind::Origin,
             crate::capability::CapabilityFlags::SHARED
                 | crate::capability::CapabilityFlags::AUTHORITATIVE,
-            crate::capability::OperationalState::Healthy,
+            crate::capability::OperationalState::from_failures(self.health().consecutive_failures),
             crate::capability::DurabilityClass::Delegated,
         )
     }
@@ -116,8 +116,9 @@ impl<V: ByteValue> CacheTier<V> for L5OriginBackend<V> {
         ttl: Option<Duration>,
     ) -> Result<(), CacheError> {
         let Some(writer) = &self.writer else {
-            // No write-through configured: a set against origin is a no-op hit.
-            return Ok(());
+            // No write-through configured: reporting success for a write
+            // that stored nothing is mock success.
+            return Err(CacheError::ConfigurationError);
         };
         let bytes = value.encode_bytes()?;
         match writer(key.0, &bytes, ttl) {
@@ -134,7 +135,7 @@ impl<V: ByteValue> CacheTier<V> for L5OriginBackend<V> {
 
     async fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError> {
         let Some(writer) = &self.writer else {
-            return Ok(());
+            return Err(CacheError::ConfigurationError);
         };
         // Represent removal as a write of an empty payload at the origin.
         match writer(key.0, &[], None) {
@@ -165,10 +166,26 @@ impl<V: ByteValue> CacheTier<V> for L5OriginBackend<V> {
     fn health(&self) -> TierHealth {
         self.health
             .lock()
-            .map_or_else(|_| TierHealth::default(), |h| h.clone())
+            .map_or_else(|_| TierHealth::poisoned(), |h| h.clone())
     }
 
     fn tier_id(&self) -> TierId {
         TierId::L5
+    }
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failopen_origin_without_writer_refuses_set_and_remove() {
+        let tier = L5OriginBackend::<Vec<u8>>::new(Box::new(|_| Ok(None)));
+        let key = KeyRef(b"tenant\0k".as_slice());
+        assert_eq!(
+            tier.set(&key, b"v".to_vec(), None).await,
+            Err(CacheError::ConfigurationError)
+        );
+        assert_eq!(tier.remove(&key).await, Err(CacheError::ConfigurationError));
     }
 }

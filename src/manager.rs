@@ -8,15 +8,14 @@ use crate::control::cachelito::{Cachelito, ControlSnapshot};
 use crate::entry::{CommitToken, EntryState, Generation, IntentKind};
 use crate::error::CacheError;
 use crate::identity::CacheContext;
-use crate::key::Key;
-use crate::key::KeyRef;
+use crate::key::{Key, KeyRef, MAX_KEY_SIZE};
 use crate::policy::{CacheOperation, CachePolicy, CacheRequest, CacheState, FailMode};
 use crate::pool::MemoryPool;
 use crate::telemetry::{Operation, OperationRecord, SharedSink};
+use crate::tier::backends::{ByteValue, MAX_VALUE_SIZE};
 use crate::tier::tier_trait::CacheTier;
 use crate::tier::{TierId, TierRegistry};
 
-const MAX_KEY_SIZE: usize = 256;
 /// Maximum populate attempts per `stampede.toml` ([retry] `max_attempts`).
 const MAX_POPULATE_ATTEMPTS: u32 = 3;
 /// Base backoff for populate retries; doubled each attempt (exponential).
@@ -275,6 +274,14 @@ pub struct CacheManager<K, V, P> {
     /// in another, which misfired whenever the caller's tier vector was not in
     /// ladder order.
     authority_tier: TierId,
+    /// Last rung of the cache ladder under this authority configuration.
+    ///
+    /// Derived from `authority_tier` (`L6` → `L5`, `L5` → `L4`): every
+    /// rung-scanning path — the write walk, the fallback scan, the eviction
+    /// walk, promotion and demotion — is bounded by this, not by the
+    /// default constant, so promoting L5 genuinely removes it from the
+    /// ladder instead of leaving it reachable through a stale bound.
+    last_cache_tier: TierId,
     /// Where operation records go. Injected rather than global: a global sink is
     /// a process-wide mutable that tests cannot isolate, and observability that
     /// cannot be isolated cannot be asserted on.
@@ -346,6 +353,24 @@ where
         pool: MemoryPool<V>,
         wait_timeout: Duration,
     ) -> Self {
+        // Positional binding must be honest: a tier claiming L6 placed at
+        // index 0 would be blind-written as a cache rung, and a stub at
+        // index 6 would pose as authority. Refuse mismatched/oversized
+        // ladders at construction (same assert shape as with_authority).
+        assert!(
+            tiers.len() <= TierId::ALL.len(),
+            "tier ladder has {} rungs, more than the {} that exist",
+            tiers.len(),
+            TierId::ALL.len()
+        );
+        for (idx, tier) in tiers.iter().enumerate() {
+            assert_eq!(
+                tier.tier_id().as_usize(),
+                idx,
+                "tier at ladder index {idx} claims {}",
+                tier.tier_id()
+            );
+        }
         CacheManager {
             policy,
             cachelito,
@@ -354,6 +379,7 @@ where
             _pool: pool,
             wait_timeout,
             authority_tier: crate::policy::AUTHORITY_TIER,
+            last_cache_tier: crate::policy::last_cache_for_authority(crate::policy::AUTHORITY_TIER),
             telemetry: std::sync::Arc::new(crate::telemetry::NoTelemetry),
             _key: PhantomData,
         }
@@ -362,16 +388,25 @@ where
     /// The same manager with a different authority rung.
     ///
     /// Authority is a configured role, so it is set here rather than inferred.
-    /// Passing a rung outside the ladder is rejected: making a cache rung
-    /// authoritative is how a fallback ends up serving as the system of record,
-    /// and it should be a construction-time error rather than a runtime surprise.
+    /// Either authority candidate is accepted: L6 (the default, Postgres) or
+    /// L5 (promoted, when Postgres is not needed). Promoting L5 moves the
+    /// ladder bound to L4 — L5 leaves the cache ladder entirely — and the
+    /// control plane's expiry sweep is told the same authority, so it spares
+    /// the promoted rung exactly as it spared L6.
+    ///
+    /// Passing a rung that is not an authority candidate is rejected: making
+    /// a cache rung authoritative is how a fallback ends up serving as the
+    /// system of record, and it should be a construction-time error rather
+    /// than a runtime surprise.
     #[must_use]
     pub fn with_authority(mut self, authority: TierId) -> Self {
         assert!(
-            authority.is_authority_rung(),
-            "authority must be the authority rung; {authority} is a cache rung"
+            authority.is_authority_candidate(),
+            "authority must be an authority candidate (L5 or L6); {authority} is a cache rung"
         );
         self.authority_tier = authority;
+        self.last_cache_tier = crate::policy::last_cache_for_authority(authority);
+        self.cachelito.set_authority(authority);
         self
     }
 
@@ -400,6 +435,14 @@ where
     #[must_use]
     pub const fn authority_tier(&self) -> TierId {
         self.authority_tier
+    }
+
+    /// Last rung of the cache ladder under this manager's authority
+    /// configuration. L5 when authority is L6 (the default), L4 when L5 was
+    /// promoted to authority.
+    #[must_use]
+    pub const fn last_cache_tier(&self) -> TierId {
+        self.last_cache_tier
     }
 
     /// Emit one operation record.
@@ -687,6 +730,22 @@ where
         Ok(KeyRef(&buf[..len]))
     }
 
+    /// Refuse a value whose encoded form exceeds [`MAX_VALUE_SIZE`].
+    ///
+    /// Admission-time, fail-closed: an oversized value is rejected with
+    /// `ConfigurationError` before any rung is touched, never truncated —
+    /// a truncated value would read back as different data. The check is
+    /// zero-copy for `String`/`Vec<u8>` (`ByteValue::encoded_len`).
+    fn check_value_bound(value: &V) -> Result<(), CacheError>
+    where
+        V: ByteValue,
+    {
+        if value.encoded_len()? > MAX_VALUE_SIZE {
+            return Err(CacheError::ConfigurationError);
+        }
+        Ok(())
+    }
+
     /// Authentication gate: reject unauthenticated requests before any
     /// state is touched (spec: `authn_gate = "pre-policy"`).
     fn check_auth(ctx: &CacheContext) -> Result<(), CacheError> {
@@ -829,11 +888,14 @@ where
                 // served. Rechecking state keeps this consistent with the
                 // `InFlight` arm above, which also reports `Miss` once the
                 // settled entry is not `Ready`.
-                if result.is_ok()
-                    && let Ok(after) = self.cachelito.peek(key_ref.0)
-                    && !matches!(after.state, EntryState::Ready)
-                {
-                    return Err(CacheError::Miss);
+                if result.is_ok() {
+                    // A failed revalidation peek must not serve the value:
+                    // unknown control state is not Ready.
+                    match self.cachelito.peek(key_ref.0) {
+                        Ok(after) if matches!(after.state, EntryState::Ready) => {}
+                        Ok(_) => return Err(CacheError::Miss),
+                        Err(e) => return Err(e),
+                    }
                 }
                 result
             }
@@ -894,6 +956,7 @@ where
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<V, CacheError>>,
+        V: ByteValue,
     {
         Self::check_auth(ctx)?;
 
@@ -987,8 +1050,16 @@ where
         Err(CacheError::Timeout)
     }
 
-    pub async fn set(&self, key: &K, value: V, ctx: &CacheContext) -> Result<(), CacheError> {
+    pub async fn set(&self, key: &K, value: V, ctx: &CacheContext) -> Result<(), CacheError>
+    where
+        V: ByteValue,
+    {
         Self::check_auth(ctx)?;
+
+        // Value bound (A7): refuse an oversized value at admission, before
+        // any rung is touched — same fail-closed shape as the key bound in
+        // `encode_key`, and the same error, so callers see one rule.
+        Self::check_value_bound(&value)?;
 
         let mut buf = [0u8; MAX_KEY_SIZE];
         let key_ref = Self::encode_key(key, ctx, &mut buf)?;
@@ -1040,7 +1111,7 @@ where
         'pass: for _pass in 0..=Self::MAX_EVICTION_PASSES {
             let mut rung = decision.tier;
 
-            'outer: while rung.is_cache_rung() {
+            'outer: while rung.is_cache_rung_under(self.last_cache_tier) {
                 let Some(tier) = self.bound_tier(&rung) else {
                     rung = previous_rung(rung);
                     continue;
@@ -1232,7 +1303,7 @@ where
     /// keep asking.
     fn try_free_somewhere_in_the_ladder(&self, key: &[u8]) -> bool {
         let mut budget = 0usize;
-        for candidate in crate::policy::cache_ladder() {
+        for candidate in crate::policy::cache_ladder_for(self.last_cache_tier) {
             let Some(tier) = self.bound_tier(&candidate) else {
                 continue;
             };
@@ -1322,15 +1393,28 @@ where
         let mut buf = [0u8; MAX_KEY_SIZE];
         let key_ref = Self::encode_key(key, ctx, &mut buf)?;
 
+        let mut first_error: Option<CacheError> = None;
         for (idx, tier) in self.tiers.iter().enumerate() {
             // Authority rule (tripwired by `invalidate_skips_l6_authority`):
             // removing the authority row would delete the record of truth. Only
             // cache rungs are cleared; authority writes invalidate downward.
-            if idx == TierId::L6.as_usize() {
+            // The authority rung is whatever this manager was configured
+            // with — L6 by default, L5 when promoted — never a literal.
+            // A hard-coded L6 here kept invalidating past a promoted L5.
+            if TierId::from_usize(idx) == Some(self.authority_tier) {
                 continue;
             }
-            // Best-effort: a tier may legitimately not hold the key.
-            let _ = tier.remove(&key_ref).await;
+            // A tier may legitimately not hold the key (Ok), but a remove
+            // error means residue may remain: report it, do not release
+            // the control entry over undeleted data, and bound the wait.
+            if let Err(e) = self.bounded(tier.remove(&key_ref)).await
+                && first_error.is_none()
+            {
+                first_error = Some(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         self.cachelito.release(key_ref.0)?;
         Ok(())
@@ -1349,11 +1433,12 @@ where
         // so every later operation on that key waits out the full timeout.
         let snapshot = self.cachelito.peek(key_ref.0)?;
 
-        if snapshot.state != EntryState::Ready {
+        if snapshot.state != EntryState::Ready || snapshot.expired {
             return Ok(false);
         }
         let Some(tier) = self.bound_tier(&snapshot.tier) else {
-            return Ok(false);
+            // Ready but unbound is TierUnavailable, not a false absence.
+            return Err(CacheError::TierUnavailable);
         };
         self.bounded(tier.contains(&key_ref)).await
     }
@@ -1374,6 +1459,7 @@ where
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<V, CacheError>>,
+        V: ByteValue,
     {
         Self::check_auth(ctx)?;
 
@@ -1403,8 +1489,8 @@ where
             // not the same as "there is none". Swallowing it into `None` would
             // report a present value as absent.
             match self.bound_tier(&before.tier) {
-                Some(tier) => self.bounded(tier.get(&key_ref)).await.unwrap_or_default(),
-                None => None,
+                Some(tier) => self.bounded(tier.get(&key_ref)).await?,
+                None => return Err(CacheError::TierUnavailable),
             }
         } else {
             None
@@ -1473,6 +1559,7 @@ where
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<V, CacheError>>,
+        V: ByteValue,
     {
         self.refresh_detailed(key, ctx, fetch)
             .await
@@ -1497,7 +1584,8 @@ where
         // rung below the ladder floor is not either. Both bounds are expressed
         // against the ladder constant so authority cannot be promoted *into* a
         // cache rung by an off-by-one.
-        if !snapshot.tier.is_cache_rung() || snapshot.tier.as_usize() == 0 {
+        if !snapshot.tier.is_cache_rung_under(self.last_cache_tier) || snapshot.tier.as_usize() == 0
+        {
             return Ok(());
         }
         let new_tier_id = TierId::from_usize(snapshot.tier.as_usize() - 1)
@@ -1523,7 +1611,9 @@ where
         // bound lives in exactly one place and the contract's `last_cache_rung`
         // has something to be checked against. An entry already on the authority
         // has nowhere to move: this is a no-op rather than an error.
-        if !snapshot.tier.is_cache_rung() || snapshot.tier >= crate::policy::LAST_CACHE_TIER {
+        if !snapshot.tier.is_cache_rung_under(self.last_cache_tier)
+            || snapshot.tier >= self.last_cache_tier
+        {
             return Ok(());
         }
         let new_tier_id = TierId::from_usize(snapshot.tier.as_usize() + 1)
@@ -1604,8 +1694,15 @@ where
         // meant the value existed in two places with one control-plane record,
         // and a later write to the source could resurrect a superseded value
         // under a fresh generation.
-        let remove_result = from_tier.remove(key_ref).await;
+        let remove_result = self.bounded(from_tier.remove(key_ref)).await;
         self.record_outcome(snapshot.tier, remove_result);
+        if let Err(e) = remove_result {
+            // Source copy remains: committing would leave the value on two
+            // rungs under one record. Remove destination residue and abort.
+            let _ = self.bounded(to_tier.remove(&key_ref2)).await;
+            intent.abort(e);
+            return Err(e);
+        }
 
         match self.cachelito.commit(intent.token(), ctx.ttl()) {
             Ok(()) => {
@@ -1646,7 +1743,7 @@ where
     /// reach the authority rung.
     #[must_use]
     pub fn nearest_bound_rung(&self, wanted: TierId) -> Option<TierId> {
-        if !wanted.is_cache_rung() {
+        if !wanted.is_cache_rung_under(self.last_cache_tier) {
             return None;
         }
         let mut idx = wanted.as_usize();
@@ -1868,6 +1965,7 @@ where
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<V, CacheError>>,
+        V: ByteValue,
     {
         let mut backoff = RETRY_BASE_BACKOFF;
         let mut attempt = 0_u32;
@@ -1947,6 +2045,7 @@ where
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<V, CacheError>>,
+        V: ByteValue,
     {
         let result = tokio::time::timeout(self.wait_timeout, fetch()).await;
         let value = match result {
@@ -1954,6 +2053,11 @@ where
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(CacheError::Timeout),
         };
+
+        // Value bound (A7), fetch path: a fetched value is admitted the same
+        // way a `set` value is. Refuse before the tier write, so an oversized
+        // fetch cannot land in a rung `set` would have refused.
+        Self::check_value_bound(&value)?;
 
         let Some(tier_id) = self.nearest_bound_rung(decision.tier) else {
             return Err(CacheError::TierUnavailable);
@@ -2008,8 +2112,30 @@ where
     ) -> Result<V, CacheError> {
         let mut buf = [0u8; MAX_KEY_SIZE];
         let key_ref = Self::encode_key(key, ctx, &mut buf)?;
+        // Resident bytes are a fallback only when a value was committed
+        // and not since invalidated/released/aborted-over. Checking
+        // `state == Absent` here was not enough (round-one fix, refuted
+        // by its own regression test when finally executed): by the time
+        // the fallback runs, `acquire` has overwritten `Absent` with
+        // `InFlight` and the failed population has overwritten that with
+        // `Failed`, so invalidated residue served as a resident copy.
+        // `resident_committed` survives those transitions. An outstanding
+        // intent or a Prepared/InFlight state likewise means the bytes
+        // may be an uncommitted write, never a fallback.
+        match self.cachelito.peek(key_ref.0) {
+            Ok(snap)
+                if snap.resident_committed
+                    && !snap.expired
+                    && snap.intent.is_none()
+                    && !matches!(
+                        snap.state,
+                        EntryState::Absent | EntryState::Prepared | EntryState::InFlight
+                    ) => {}
+            Ok(_) => return Err(cause),
+            Err(e) => return Err(e),
+        }
 
-        for tier_id in crate::policy::cache_ladder() {
+        for tier_id in crate::policy::cache_ladder_for(self.last_cache_tier) {
             if !self.has_tier(&tier_id) {
                 continue;
             }

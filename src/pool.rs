@@ -39,6 +39,11 @@ impl<V> MemoryPool<V> {
         if idx >= self.capacity {
             return Err(crate::error::CacheError::ConfigurationError);
         }
+        if self.slots[idx].is_none() {
+            // Double-deallocate would push a duplicate free index and hand
+            // the same slot to two allocations.
+            return Err(crate::error::CacheError::ConfigurationError);
+        }
         self.slots[idx] = None;
         self.free_indices.push(idx);
         Ok(())
@@ -60,5 +65,24 @@ impl<V> MemoryPool<V> {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    #[test]
+    fn failopen_double_deallocate_is_refused() {
+        let mut pool = MemoryPool::new(2).expect("pool");
+        let idx = pool.allocate("v").expect("alloc");
+        pool.deallocate(idx).expect("first free");
+        assert!(
+            pool.deallocate(idx).is_err(),
+            "double free must not duplicate the free index"
+        );
+        let a = pool.allocate("a").expect("a");
+        let b = pool.allocate("b").expect("b");
+        assert_ne!(a, b);
     }
 }

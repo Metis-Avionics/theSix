@@ -9,3 +9,5 @@ cc eb2c35999e40eb69955a66015535d3787a1821e69bd390c2c974bfd3e986bb21 # shrinks to
 cc 5419b3923d32a43de3140829cd11ddee4602d5f1953f98c8e6275dfc5335b1ae # shrinks to keys = ["j", "j"], rounds = 1
 cc 5e3a67f126b88646049e2398a1a93a0699bc539e0ba695e897605e919fd4b336 # shrinks to ops = [Set("w", "a"), Fetch("w", "b")]
 cc d736623ec858396151c31ae696e5e82b4115a398a6c8aacabaf3c4acf6a69733 # shrinks to keys = ["u", "u"], rounds = 1
+cc 1895df830f08bf47db4276caf266d3459ef2f4f9af8cc01e6d3c93ccf488ad6a # shrinks to stall_after = 1, probes = ["n", "awan", "q", "ft"]
+cc 3d21d7596f2fa51779ce8112dead94669eb7f57f9e5924d12a4668384e84054c # shrinks to bound = [true, true], writes = []

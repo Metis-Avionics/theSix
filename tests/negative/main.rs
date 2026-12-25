@@ -24,7 +24,8 @@ use testkit::{
 };
 use thesix::{
     CacheContext, CacheError, CacheManager, CacheTier, Cachelito, DefaultPolicy, FaultClass,
-    FaultPlan, KeyRef, L0Stub, MemoryPool, OpKind, RecoveryReport, TierId, TierRegistry,
+    FaultPlan, KeyRef, L0Stub, L1Stub, MAX_VALUE_SIZE, MemoryPool, OpKind, RecoveryReport, TierId,
+    TierRegistry,
 };
 
 /// The manager every case uses unless it needs a specific topology.
@@ -517,7 +518,7 @@ testkit::declare_cases! {
 
         let key = "contended".to_string();
         let thief = testkit::ThiefTier::wrap(
-            Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
+            Arc::new(L1Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
             &key,
         );
         let l0 = testkit::RecordingTier::wrap(Arc::new(L0Stub::<String>::new()));
@@ -785,10 +786,11 @@ testkit::declare_cases! {
     async fn fallback_unavailable() {
         // Every rung refuses. The fail-open scan must find nothing and must
         // report the *original* cause, not a generic population failure.
-        let tiers: Vec<Arc<dyn CacheTier<String>>> = (0..6)
-            .map(|_| {
+        let tiers: Vec<Arc<dyn CacheTier<String>>> = default_tiers::<String>()
+            .into_iter()
+            .map(|t| {
                 let (t, _) = faulty(
-                    Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
+                    t,
                     FaultPlan::new()
                         .push(OpKind::Get, FaultClass::ReadFailure)
                         .push(OpKind::Set, FaultClass::WriteFailure),
@@ -942,6 +944,58 @@ async fn substituted_process_restart() {
     );
     assert!(!cfg!(feature = "sled"));
 }
+
+/// A7 (hardening inventory): the public key bound is 512, so a key that fits
+/// 512 but not the old private 256-byte manager buffer must be admitted.
+/// Before the unification the manager's private `MAX_KEY_SIZE = 256`
+/// rejected it with `ConfigurationError` while `thesix::MAX_KEY_SIZE`
+/// promised 512 — two bounds for one concept.
+/// mitred: T1499, CWE-400
+#[tokio::test]
+async fn a_key_between_the_old_and_new_bound_is_admitted() {
+    let m = mgr();
+    let key = "k".repeat(300);
+    let value = "between-bounds".to_string();
+    m.set(&key, value.clone(), &test_ctx())
+        .await
+        .expect("a 300-byte key fits the 512-byte bound and must be admitted");
+    assert_eq!(
+        m.get(&key, &test_ctx()).await.expect("get after set"),
+        Some(value),
+        "the admitted key must round-trip"
+    );
+}
+
+/// A7 (hardening inventory): an oversized value is refused at admission,
+/// before any rung is touched, and nothing is stored — never truncated.
+/// mitred: T1499, CWE-400
+#[tokio::test]
+async fn an_oversized_value_is_refused_not_truncated() {
+    let m = mgr();
+    let key = "oversized-value".to_string();
+    let value = "v".repeat(MAX_VALUE_SIZE + 1);
+    assert_eq!(
+        m.set(&key, value, &test_ctx()).await,
+        Err(CacheError::ConfigurationError),
+        "a value over MAX_VALUE_SIZE must be refused explicitly"
+    );
+    // A refused write stores nothing, so the key is absent — and in this
+    // API an absent key reads as `Err(Miss)`, not `Ok(None)` (see
+    // `tests/integration.rs` / `tests/capability.rs`).
+    assert!(
+        matches!(m.get(&key, &test_ctx()).await, Err(CacheError::Miss)),
+        "a refused write must have stored nothing"
+    );
+    // Repeatable: the refusal is a bound, not a one-off failure.
+    assert_eq!(
+        m.set(&key, "small".to_string(), &test_ctx())
+            .await
+            .map(|_| ()),
+        Ok(()),
+        "the same key must still accept a small value afterwards"
+    );
+}
+
 /// The registry and the contract must agree, or this file is testing a fiction.
 #[test]
 fn this_file_covers_every_required_case() {
@@ -1077,7 +1131,7 @@ async fn retry_counts_are_bounded_and_observed() {
         f as Arc<dyn CacheTier<String>>
     };
     let (dead, _) = faulty(
-        Arc::new(L0Stub::<String>::new()),
+        Arc::new(L1Stub::<String>::new()),
         FaultPlan::new().push(OpKind::Set, FaultClass::WriteFailure),
     );
     let m = manager_from_tiers(
@@ -1125,4 +1179,205 @@ async fn retry_counts_are_bounded_and_observed() {
         attempts <= 64,
         "the thief won {attempts} times, above the declared ceiling of 64"
     );
+}
+
+// --- Failopen sweep regressions (2026-12-19) ---
+
+#[tokio::test]
+async fn failopen_remove_propagates_tier_error_and_keeps_entry() {
+    let (tier, ledger) = faulty(
+        Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
+        FaultPlan::new(),
+    );
+    let m = single_rung(Arc::clone(&tier) as Arc<dyn CacheTier<String>>);
+    let key = "rm".to_string();
+    m.set(&key, "v".into(), &test_ctx()).await.expect("seed");
+    tier.arm(FaultPlan::new().push(OpKind::Remove, FaultClass::WriteFailure));
+    let err = m
+        .remove(&key, &test_ctx())
+        .await
+        .expect_err("remove must not report success");
+    assert!(
+        matches!(
+            err,
+            CacheError::TierUnavailable | CacheError::WriteIndeterminate
+        ),
+        "{err:?}"
+    );
+    assert!(
+        ledger.fired(FaultClass::WriteFailure) >= 1,
+        "fault never fired"
+    );
+    // Control entry not released over undeleted data.
+    let snap = m
+        .cachelito()
+        .peek(&testkit::framed_key(&test_ctx(), &key))
+        .expect("peek");
+    assert_eq!(snap.state, thesix::EntryState::Ready);
+}
+
+#[tokio::test]
+async fn failopen_exists_expired_is_false_and_zero_ttl_never_serves() {
+    let m = mgr();
+    let key = "ttl0".to_string();
+    let ctx = test_ctx().with_ttl(Duration::ZERO);
+    m.set(&key, "v".into(), &ctx).await.expect("set zero ttl");
+    assert!(!m.exists(&key, &test_ctx()).await.expect("exists"));
+    assert!(
+        m.get(&key, &test_ctx()).await.is_err(),
+        "zero-TTL value served"
+    );
+}
+
+#[tokio::test]
+async fn failopen_refresh_propagates_current_read_error() {
+    let (tier, ledger) = faulty(
+        Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>,
+        FaultPlan::new(),
+    );
+    let m = single_rung(Arc::clone(&tier) as Arc<dyn CacheTier<String>>);
+    let key = "rf".to_string();
+    m.set(&key, "v".into(), &test_ctx()).await.expect("seed");
+    tier.arm(FaultPlan::new().push(OpKind::Get, FaultClass::ReadFailure));
+    let err = m
+        .refresh(&key, &test_ctx(), || async { Ok("new".to_string()) })
+        .await
+        .expect_err("refresh swallowed the current-read error");
+    assert_eq!(err, CacheError::TierUnavailable);
+    assert_eq!(ledger.fired(FaultClass::ReadFailure), 1);
+}
+
+#[tokio::test]
+async fn failopen_fallback_does_not_resurrect_invalidated_value() {
+    // Explicit fail-open policy: even then, invalidated residue must not serve.
+    #[derive(Clone)]
+    struct OpenPolicy;
+    impl thesix::CachePolicy<String, String> for OpenPolicy {
+        fn select(
+            &self,
+            req: &thesix::CacheRequest<String, String>,
+            state: &thesix::CacheState,
+            id: &thesix::IdentityContext,
+        ) -> thesix::PolicyDecision {
+            let mut d = DefaultPolicy.select(req, state, id);
+            d.fail_mode = thesix::FailMode::Open;
+            d
+        }
+    }
+    let pool = MemoryPool::new(1024).expect("pool");
+    let m = CacheManager::with_timeout(
+        OpenPolicy,
+        Cachelito::new(),
+        TierRegistry::new(),
+        default_tiers::<String>(),
+        pool,
+        Duration::from_millis(250),
+    );
+    let key = "inv".to_string();
+    m.set(&key, "secret".into(), &test_ctx())
+        .await
+        .expect("seed");
+    m.invalidate(&key, &test_ctx()).await.expect("invalidate");
+    let err = m
+        .get_or_fetch(&key, &test_ctx(), || async {
+            Err::<String, _>(CacheError::PopulationFailed)
+        })
+        .await
+        .expect_err("invalidated value resurrected by fallback");
+    assert_eq!(err, CacheError::PopulationFailed);
+}
+
+#[test]
+#[should_panic(expected = "claims")]
+fn failopen_manager_refuses_misplaced_tier() {
+    let pool = MemoryPool::new(16).expect("pool");
+    // L5 stub at ladder index 0: positional substitution.
+    let _ = CacheManager::<String, String, DefaultPolicy>::new(
+        DefaultPolicy,
+        Cachelito::new(),
+        TierRegistry::new(),
+        vec![Arc::new(thesix::L5Stub::new())],
+        pool,
+    );
+}
+
+#[tokio::test]
+async fn failopen_fallback_refuses_uncommitted_intent_and_serves_committed_stale() {
+    #[derive(Clone)]
+    struct OpenPolicy;
+    impl thesix::CachePolicy<String, String> for OpenPolicy {
+        fn select(
+            &self,
+            req: &thesix::CacheRequest<String, String>,
+            state: &thesix::CacheState,
+            id: &thesix::IdentityContext,
+        ) -> thesix::PolicyDecision {
+            let mut d = DefaultPolicy.select(req, state, id);
+            d.fail_mode = thesix::FailMode::Open;
+            d
+        }
+    }
+    let pool = MemoryPool::new(1024).expect("pool");
+    let m = Arc::new(CacheManager::with_timeout(
+        OpenPolicy,
+        Cachelito::new(),
+        TierRegistry::new(),
+        default_tiers::<String>(),
+        pool,
+        Duration::from_millis(250),
+    ));
+
+    // Positive control: a committed resident copy, demoted to Stale,
+    // still serves under explicit FailMode::Open when the fetch fails.
+    let stale_key = "stale".to_string();
+    m.set(&stale_key, "resident".into(), &test_ctx())
+        .await
+        .expect("seed stale");
+    m.cachelito()
+        .set_state(
+            &testkit::framed_key(&test_ctx(), &stale_key),
+            thesix::EntryState::Stale,
+        )
+        .expect("demote");
+    let served = m
+        .get_or_fetch(&stale_key, &test_ctx(), || async {
+            Err::<String, _>(CacheError::PopulationFailed)
+        })
+        .await
+        .expect("committed stale resident must serve under FailMode::Open");
+    assert_eq!(served, "resident");
+
+    // An outstanding commit intent means the resident bytes may be an
+    // uncommitted write: the fallback must refuse them.
+    let key = "prepared".to_string();
+    m.set(&key, "old".into(), &test_ctx()).await.expect("seed");
+    m.cachelito()
+        .set_state(
+            &testkit::framed_key(&test_ctx(), &key),
+            thesix::EntryState::Stale,
+        )
+        .expect("demote");
+    let m2 = Arc::clone(&m);
+    let framed = testkit::framed_key(&test_ctx(), &key);
+    let err = m
+        .get_or_fetch(&key, &test_ctx(), move || {
+            let m2 = Arc::clone(&m2);
+            let framed = framed.clone();
+            async move {
+                // A concurrent writer prepares (but never commits) while
+                // this population is in flight.
+                m2.cachelito()
+                    .prepare(&framed, None, TierId::L1, thesix::IntentKind::Write)
+                    .expect("prepare");
+                Err::<String, _>(CacheError::PopulationFailed)
+            }
+        })
+        .await
+        .expect_err("uncommitted intent residue served by fallback");
+    assert_eq!(err, CacheError::PopulationFailed);
+    let snap = m
+        .cachelito()
+        .peek(&testkit::framed_key(&test_ctx(), &key))
+        .expect("peek");
+    assert!(snap.intent.is_some(), "intent vanished; test was vacuous");
 }

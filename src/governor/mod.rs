@@ -116,6 +116,11 @@ pub struct GovernorSettings {
     /// Minimum intent age the recovery sweep considers, or `None` for the
     /// crate default ([`crate::continuity::INTENT_RECOVERY_AGE`]).
     pub recover_after: Option<Duration>,
+    /// Which rung is the system of record. L6 by default; L5 when the
+    /// application promoted L5 to authority. Planning bounds — which rungs
+    /// may be rebound, promoted from, or demoted to — are derived from this,
+    /// so a promoted L5 is never planned as a cache rung.
+    pub authority: TierId,
 }
 
 impl Default for GovernorSettings {
@@ -128,6 +133,7 @@ impl Default for GovernorSettings {
             pressure_threshold: 0.85,
             hot_heat: 8,
             recover_after: None,
+            authority: TierId::L6,
         }
     }
 }
@@ -541,12 +547,19 @@ fn plan_tick(
         ..GovernorPlan::default()
     };
 
+    // The ladder bound follows the configured authority: L5 authority
+    // means L4 is the last cache rung, and every filter below must use this
+    // bound rather than the default constant, or planning would keep
+    // treating the promoted rung as a cache rung.
+    let last_cache = crate::policy::last_cache_for_authority(settings.authority);
+    let is_cache = |t: TierId| t.is_cache_rung_under(last_cache);
+
     // Rebind the worst rungs first, bounded by budget. Worst = deepest rung
     // first, because an unavailable distributed rung strands more of the ladder
     // than a degraded local one.
     let mut degraded: Vec<TierId> = TierId::ALL
         .iter()
-        .filter(|t| t.is_cache_rung())
+        .filter(|t| is_cache(**t))
         .filter(|t| {
             matches!(
                 observation.rung_state[t.as_usize()],
@@ -581,7 +594,7 @@ fn plan_tick(
         .iter()
         .filter(|v| {
             v.state == EntryState::Ready
-                && v.tier.is_cache_rung()
+                && is_cache(v.tier)
                 && v.tier.as_usize() > 0
                 && heat.get(&v.identity).copied().unwrap_or(0) >= settings.hot_heat
         })
@@ -601,7 +614,7 @@ fn plan_tick(
     // the ladder, bounded by what the promote leg left.
     let rung_pressure: Vec<TierId> = TierId::ALL
         .iter()
-        .filter(|t| t.is_cache_rung())
+        .filter(|t| is_cache(**t))
         .copied()
         .filter(|t| {
             rung_occupancy(observation, *t)
@@ -614,8 +627,8 @@ fn plan_tick(
             .iter()
             .filter(|v| {
                 v.state == EntryState::Ready
-                    && v.tier.is_cache_rung()
-                    && v.tier.as_usize() < crate::policy::LAST_CACHE_TIER.as_usize()
+                    && is_cache(v.tier)
+                    && v.tier.as_usize() < last_cache.as_usize()
                     && rung_pressure.contains(&v.tier)
                     && heat.get(&v.identity).copied().unwrap_or(0) == 0
             })

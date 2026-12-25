@@ -139,7 +139,9 @@ impl PolicyDecision {
             tier,
             operation: CacheOperation::Get,
             population: PopulationStrategy::SingleFlight,
-            fail_mode: FailMode::Open,
+            // Fail-closed by default: a policy that wants the resident-copy
+            // fallback must opt in explicitly by setting `FailMode::Open`.
+            fail_mode: FailMode::Closed,
         }
     }
 
@@ -191,6 +193,30 @@ pub const fn cache_ladder() -> [crate::tier::TierId; 6] {
 
 /// The authority rung, named once so no call site infers it from a tier number.
 pub const AUTHORITY_TIER: crate::tier::TierId = crate::tier::TierId::L6;
+
+/// The last cache rung for a given authority configuration.
+///
+/// The default configuration's bound is [`LAST_CACHE_TIER`]; an L5-authority
+/// manager's bound is L4. This is the runtime form of that constant, for
+/// call sites that hold a configured authority rather than the default.
+#[must_use]
+pub const fn last_cache_for_authority(authority: TierId) -> TierId {
+    TierId::last_cache_for(authority)
+}
+
+/// Every rung the cache ladder may select under a given ladder bound, in
+/// ladder order.
+///
+/// The runtime form of [`cache_ladder`]: an L5-authority manager's ladder
+/// stops at L4, so its fallback scan, eviction walk and promotion bounds
+/// never touch the promoted rung.
+pub fn cache_ladder_for(last_cache: TierId) -> Vec<TierId> {
+    TierId::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_cache_rung_under(last_cache))
+        .collect()
+}
 
 /// Decision precedence, per `specs/policy.toml`. Lower number = applied first.
 pub mod precedence {
@@ -325,4 +351,20 @@ pub trait CachePolicy<K, V>: Send + Sync {
         state: &CacheState,
         identity: &IdentityContext,
     ) -> PolicyDecision;
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    #[test]
+    fn failopen_allow_defaults_to_closed_not_open() {
+        assert_eq!(
+            PolicyDecision::allow(TierId::L1).fail_mode,
+            FailMode::Closed
+        );
+        let req = CacheRequest::<String, String>::new(CacheOperation::Get, "k".into());
+        let d = DefaultPolicy.select(&req, &CacheState::new(), &IdentityContext::anonymous());
+        assert_eq!(d.fail_mode, FailMode::Closed);
+    }
 }

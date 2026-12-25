@@ -197,7 +197,7 @@ async fn a_writer_that_keeps_losing_retries_its_rung_and_reports_write_contended
     use std::sync::atomic::Ordering::SeqCst;
 
     let key = "contended".to_string();
-    let thief = ThiefTier::wrap(Arc::new(thesix::L0Stub::<String>::new()), &key);
+    let thief = ThiefTier::wrap(Arc::new(thesix::L1Stub::<String>::new()), &key);
     let l0_rec = RecordingTier::wrap(Arc::new(thesix::L0Stub::<String>::new()));
     let l0_tally = l0_rec.tally();
 
@@ -245,7 +245,7 @@ async fn a_single_lost_race_is_absorbed_and_both_writers_succeed() {
 
     let l0_rec = RecordingTier::wrap(Arc::new(thesix::L0Stub::<String>::new()));
     let l0_tally = l0_rec.tally();
-    let l1_inner = Arc::new(thesix::L0Stub::<String>::new());
+    let l1_inner = Arc::new(thesix::L1Stub::<String>::new());
     // The tally must come from the wrapper the manager actually holds, not from
     // a throwaway one -- otherwise it reads zero forever and asserts nothing.
     let l1_rec = RecordingTier::wrap(RendezvousTier::wrap(l1_inner.clone(), 2));

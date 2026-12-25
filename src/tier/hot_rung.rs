@@ -160,7 +160,7 @@ impl<V: Clone + Send + Sync + 'static> CacheTier<V> for HotRungTier<V> {
     fn health(&self) -> TierHealth {
         match self.current() {
             Ok(inner) => inner.health(),
-            Err(_) => TierHealth::default(),
+            Err(_) => TierHealth::poisoned(),
         }
     }
 

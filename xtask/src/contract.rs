@@ -58,6 +58,7 @@ impl GateKind {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gate {
     pub name: String,
     pub kind: GateKind,
@@ -80,6 +81,7 @@ pub struct Gate {
 /// declares its own expected contents can be defused by editing itself — the
 /// counts have to live somewhere the tracker does not control.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MergeReadiness {
     /// Path to the findings tracker, relative to the repository root. Read by the
     /// `merge_readiness` gate rather than hardcoded, so moving the tracker is a
@@ -106,12 +108,14 @@ fn default_tracker() -> String {
 /// be expressible without it — and a key is enough, because the thing worth
 /// banning is the act of adding a co-author trailer, not one particular value.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Attribution {
     #[serde(default)]
     forbidden_trailers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GateOrder {
     order: Vec<String>,
 }
@@ -524,12 +528,53 @@ impl Contract {
         let mut problems = Vec::new();
         for gate in &self.gates {
             for target in &gate.targets {
-                if !crate::gates::test_target_exists(root, target) {
+                // `lib` is the src/ unit-test battery (`--lib`), not an
+                // integration target on disk.
+                if target != "lib" && !crate::gates::test_target_exists(root, target) {
                     problems.push(format!(
                         "gate {:?} targets tests/{target}.rs or tests/{target}/main.rs, \
                          neither of which exists",
                         gate.name
                     ));
+                }
+            }
+        }
+        // The converse rot, found 2026-12-19: a target that exists on disk but
+        // no gate claims executes nowhere, while `tests_all_targets` still
+        // reads true. That is exactly how `tests/tls_tests.rs` and the whole
+        // src/ unit battery (89 tests) sat unexecuted. Scan the checkout:
+        // every tests/*.rs and tests/*/main.rs target must be claimed by a
+        // gate, and some gate must claim `lib`.
+        let claimed: std::collections::BTreeSet<&str> = self
+            .gates
+            .iter()
+            .flat_map(|g| g.targets.iter().map(String::as_str))
+            .collect();
+        if !claimed.contains("lib") {
+            problems.push(
+                "no gate claims the `lib` target, so the src/ unit tests execute nowhere"
+                    .to_string(),
+            );
+        }
+        if let Ok(entries) = std::fs::read_dir(root.join("tests")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let target = if path.is_dir() {
+                    path.join("main.rs")
+                        .is_file()
+                        .then(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    Some(path.file_stem().map(|n| n.to_string_lossy().into_owned()))
+                } else {
+                    None
+                };
+                if let Some(Some(name)) = target {
+                    if !claimed.contains(name.as_str()) {
+                        problems.push(format!(
+                            "test target {name:?} exists on disk but no gate runs it; \
+                             unexecuted coverage is a gap, not coverage"
+                        ));
+                    }
                 }
             }
         }
