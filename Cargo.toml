@@ -1,6 +1,6 @@
 [workspace]
 members = ["xtask", "testkit"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "mitred/tools/ast-extract"]
 
 [package]
 name = "thesix"
@@ -49,6 +49,11 @@ categories = [
 tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
 thiserror = "2"
 async-trait = "0.1"
+# L1 is defined by LRU: the bound is the semantics, not an option, so `lru` is
+# a mandatory dependency rather than a feature. `moka` (L2), `sqlx`
+# (L6 Postgres) and `reqwest` (L5 HelixDB HTTP) stay feature-gated because
+# those rungs have an in-memory fallback when the backend is not compiled in.
+lru = "0.18"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -74,12 +79,46 @@ serde = { version = "1", features = ["derive"] }
 # Dev-only harness crate: fault injection, recording/probing tiers, manager
 # builders. A path-only dev-dependency, so it is stripped on publish.
 testkit = { path = "testkit" }
+# TLS tests only (`tests/tls_tests.rs`, features `helix` + `tls`). Exact
+# pins, verified against the crates.io sparse index 2026-12-11: rcgen
+# 0.14.12 (test CA + localhost leaf for the in-test TLS server), rustls
+# 0.23.48, tokio-rustls 0.26.6. No `tls12` anywhere: the in-test server
+# offers TLS 1.3 only, matching the production listener and clients.
+rcgen = { version = "=0.14.12" }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "logging", "aws_lc_rs", "prefer-post-quantum"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "aws_lc_rs"] }
 
 [features]
 default = []
 redis = ["dep:redis"]
 sled = ["dep:sled"]
 oxigraph = ["dep:oxigraph"]
+# L2 Moka backend. Removed in 0.2.0 when the rung was a stub; re-added here.
+# Without it L2 is the in-memory fallback and reports `InMemoryFallback`.
+moka = ["dep:moka"]
+# L5 HelixDB backend (minimal HTTP tier over the HelixDB Cypher endpoint).
+# Without it L5 is the Oxigraph backend (feature `oxigraph`) or the fallback.
+helix = ["dep:reqwest", "dep:serde_json"]
+# L6 Postgres authority backend (sqlx, tokio runtime, no TLS: TLS is a later
+# phase, so an `https`/`sslmode=require` URL is a configuration error here
+# rather than a silently plaintext connection — see `L6PostgresBackend`).
+postgres = ["dep:sqlx"]
+# TLS 1.3 for the remote backends (L5 HelixDB, L6 Postgres). Standalone:
+# it does not imply any backend feature — combine with `helix` and/or
+# `postgres`. The weak `?/` forms matter: `tls` must not drag sqlx or
+# reqwest in on its own. With `tls`, L5 builds a preconfigured rustls
+# client (TLS 1.3 only, aws-lc-rs, X25519MLKEM768) and L6 enables sqlx's
+# `tls-rustls-aws-lc-rs` provider; without `tls`, any URL demanding TLS is
+# a configuration error. L3 `rediss://` stays refused under `tls` too —
+# `redis` 0.24's TLS stack is rustls 0.21/ring and cannot meet this bar
+# (see `tier::backends::tls_policy`).
+tls = [
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:rustls-pemfile",
+    "sqlx?/tls-rustls-aws-lc-rs",
+    "reqwest?/rustls-tls-manual-roots-no-provider",
+]
 faults = []
 # `.env` loading for the governor's bootstrap. Optional because a consumer that
 # configures through its own mechanism must not carry a file-format parser it
@@ -115,6 +154,75 @@ optional = true
 [dependencies.oxigraph]
 version = "0.5"
 default-features = false
+optional = true
+
+# L2: Moka 0.12, `sync` cache only. The `future` cache would add a second
+# async runtime surface for a tier whose trait methods are already async; the
+# sync cache is called from those methods with no guard held across `.await`.
+# MSRV 1.71 per upstream, comfortably under this crate's 1.98.
+[dependencies.moka]
+version = "0.12"
+default-features = false
+features = ["sync"]
+optional = true
+
+# L6: sqlx 0.8, Postgres driver on the tokio runtime, no TLS features and no
+# `macros` — compile-time checked queries would need a live database at build
+# time, so this backend uses the runtime query API only. TLS arrives via the
+# crate-level `tls` feature (`tls-rustls-aws-lc-rs`: rustls 0.23 over
+# aws-lc-rs, the only sqlx TLS stack that can offer X25519MLKEM768; the
+# default `tls-rustls` is ring and is NOT used). Without `tls`, a URL
+# demanding TLS is a configuration error in `L6PostgresBackend::connect`
+# rather than a silently plaintext connection. Note sqlx builds its rustls
+# client with `with_safe_default_protocol_versions()` (TLS 1.2 + 1.3), so
+# TLS-1.3-only is enforced by this backend after connect
+# (`pg_stat_ssl` check in `l6_postgres.rs`), not by sqlx.
+[dependencies.sqlx]
+version = "0.8"
+default-features = false
+features = ["postgres", "runtime-tokio"]
+optional = true
+
+# L5: minimal HelixDB HTTP client. `default-features = false` + `json` only:
+# no TLS backend is enabled by default, so only `http://` URLs work; an
+# `https://` URL is a construction-time `ConfigurationError`, not a
+# silently-plaintext connection. The crate-level `tls` feature adds
+# reqwest's `rustls-tls-manual-roots-no-provider` plumbing, and
+# `L5HelixBackend` then builds its own preconfigured rustls client
+# (TLS 1.3 only, aws-lc-rs, X25519MLKEM768, webpki roots + operator
+# roots) — reqwest's stock `rustls-tls` feature is ring-based and is NOT
+# used. The published `helix-db` SDK was not used: its DSL sends named
+# queries the server must already define, and its 3.0.0 `Client` has no
+# Cypher/SQL helpers, so a generic key/value tier cannot be built on it
+# without a Helix project of its own. See `src/tier/backends/l5_helix.rs`.
+[dependencies.reqwest]
+version = "0.12"
+default-features = false
+features = ["json"]
+optional = true
+
+# TLS 1.3 stack for the remote backends (feature `tls`). Exact pins,
+# verified against the crates.io sparse index 2026-12-11: rustls 0.23.48,
+# webpki-roots 1.0.12, rustls-pemfile 2.2.0. rustls is built with
+# default-features = false and WITHOUT `tls12`: TLS 1.3 only, and
+# `prefer-post-quantum` makes the aws-lc-rs provider (1.19.0) prefer the
+# hybrid X25519MLKEM768 key exchange.
+[dependencies.rustls]
+version = "=0.23.48"
+default-features = false
+features = ["std", "logging", "aws_lc_rs", "prefer-post-quantum"]
+optional = true
+
+[dependencies.webpki-roots]
+version = "=1.0.12"
+optional = true
+
+[dependencies.rustls-pemfile]
+version = "=2.2.0"
+optional = true
+
+[dependencies.serde_json]
+version = "1"
 optional = true
 
 [[bench]]
@@ -155,3 +263,20 @@ debug = 0
 debug = 0
 lto = "thin"
 codegen-units = 1
+
+# Publishing profile (Leo's toolchain preference, 2026-12-10): fat LTO for
+# release artifacts shipped to crates.io. Inherits `release` (thin LTO for
+# normal builds stays untouched) and only upgrades the link step:
+# `lto = "fat"` + `codegen-units = 1`. Panic behaviour is not changed here.
+#
+# Named `dist`, not `publish`: `publish` is a reserved Cargo profile name,
+# and a `[profile.publish]` section makes every cargo command in this
+# workspace fail at manifest parse time. (That is exactly what happened
+# when this profile was first added under the reserved name.) Build or
+# package publishing artifacts with `cargo build --profile dist` /
+# `cargo package --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = 0

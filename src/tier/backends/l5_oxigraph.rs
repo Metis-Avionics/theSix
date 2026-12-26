@@ -19,6 +19,13 @@
 //! `rocksdb`, which would pull a C++ toolchain into a stock-Rust build for a
 //! backend nobody has asked to make durable yet. `L4SledBackend` is the
 //! persistent local rung; this one is an RDF projection source.
+//!
+//! # Store-side authorization
+//!
+//! None: the in-process store has no auth layer, so tenant isolation is the
+//! framed subject IRI, exactly as in the `HelixDB` tier. There is no SPARQL
+//! authz layer, and no user-supplied SPARQL ever reaches the store — keys
+//! become hex-encoded URNs, so injection through a key is not a query path.
 
 use oxigraph::model::{GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term};
 use oxigraph::store::Store;
@@ -34,6 +41,7 @@ use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 const ENTRY_NS: &str = "urn:thesix:entry:";
 /// Predicate marking the value slot of an entry.
 const VALUE_PRED: &str = "urn:thesix:value";
+const EXPIRY_PRED: &str = "urn:thesix:expiry";
 
 /// Hex-encodes bytes for embedding in an IRI or a literal.
 ///
@@ -95,6 +103,56 @@ impl<V: ByteValue> L5OxigraphBackend<V> {
         })
     }
 
+    /// Remove every quad stored for `subject`, whatever its object is.
+    ///
+    /// Oxigraph's `Store::remove` matches an *exact* quad, so removing the
+    /// new quad before inserting it only removes a quad that already holds
+    /// the new value — when the old literal differs, the old quad stays and
+    /// the subject accumulates one quad per distinct value ever written.
+    /// That was the live bug in `set` until this helper existed: re-setting
+    /// a key with a changed value left the stale quad readable, and `get`
+    /// returned whichever quad the store yielded first. Every removal in
+    /// this type goes through here, so a subject holds at most one quad.
+    fn remove_all_for(&self, subject: &NamedNode) -> Result<(), CacheError> {
+        let pattern_subject: NamedOrBlankNode = subject.clone().into();
+        // The iterator itself is infallible; individual items may not be. A quad
+        // that cannot be read back cannot be removed either, so surface it
+        // rather than silently skipping and leaving the entry behind.
+        let mut to_remove: Vec<Quad> = Vec::new();
+        for found in self
+            .store
+            .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
+        {
+            to_remove.push(found.map_err(map_store_error)?);
+        }
+        for q in &to_remove {
+            // `remove` borrows: `From<&Quad> for QuadRef` is the conversion.
+            self.store.remove(q).map_err(map_store_error)?;
+        }
+        Ok(())
+    }
+
+    /// Count the quads stored for one key's subject.
+    ///
+    /// Test-only. Deliberately *not* behind `#[cfg(test)]`: that only
+    /// applies to unit tests inside this crate, and the tests that need this
+    /// live in `tests/`, which is a separate crate that would not see it.
+    /// It is inert unless called, and it is the only way to prove a re-set
+    /// replaced rather than accumulated — `get` alone cannot tell, because
+    /// the store may yield the new quad first while the stale one lingers.
+    pub fn quad_count_for_test(&self, key: &KeyRef<'_>) -> Result<usize, CacheError> {
+        let subject = Self::subject_for(key)?;
+        let pattern_subject: NamedOrBlankNode = subject.into();
+        let mut count = 0;
+        for found in self
+            .store
+            .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
+        {
+            let _ = found.map_err(map_store_error)?;
+            count += 1;
+        }
+        Ok(count)
+    }
     /// Builds the entry subject IRI for a key.
     ///
     /// Returns `Err` rather than unwrapping: the input is hex plus a constant
@@ -112,30 +170,63 @@ impl<V: ByteValue> L5OxigraphBackend<V> {
         NamedNode::new(VALUE_PRED).map_err(map_store_error)
     }
 
+    fn expiry_predicate() -> Result<NamedNode, CacheError> {
+        NamedNode::new(EXPIRY_PRED).map_err(map_store_error)
+    }
+
     fn find_value(&self, key: &KeyRef<'_>) -> Result<Option<Vec<u8>>, CacheError> {
         let subject = Self::subject_for(key)?;
         let pattern_subject: NamedOrBlankNode = subject.clone().into();
+        let mut value: Option<Vec<u8>> = None;
+        let mut expiry: Option<i64> = None;
         for found in self
             .store
             .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
         {
             let q = found.map_err(map_store_error)?;
-            if let NamedOrBlankNode::NamedNode(node) = &q.subject
-                && node.as_str() == subject.as_str()
-            {
-                return Ok(Some(match &q.object {
-                    Term::Literal(l) => l.value().as_bytes().to_vec(),
-                    _ => Vec::new(),
-                }));
+            // Only our predicates count; a foreign quad for the subject
+            // previously returned as the value (or as empty bytes).
+            let pred = q.predicate.as_str();
+            if pred != VALUE_PRED && pred != EXPIRY_PRED {
+                continue;
+            }
+            let Term::Literal(l) = &q.object else {
+                return Err(CacheError::SerializationFailed);
+            };
+            if pred == VALUE_PRED {
+                value = Some(l.value().as_bytes().to_vec());
+            } else {
+                expiry = Some(
+                    l.value()
+                        .parse::<i64>()
+                        .map_err(|_| CacheError::SerializationFailed)?,
+                );
             }
         }
-        Ok(None)
+        let Some(value) = value else { return Ok(None) };
+        // TTL was previously ignored entirely (`_ttl`), so entries never
+        // expired. A record without an expiry quad is malformed/legacy:
+        // refuse rather than serve it forever.
+        let expiry = expiry.ok_or(CacheError::SerializationFailed)?;
+        if expiry != 0 && now_millis() >= expiry {
+            self.remove_all_for(&subject)?;
+            return Ok(None);
+        }
+        Ok(Some(value))
     }
 }
 
 /// oxigraph surfaces storage problems as its own error type; the cache only
 /// distinguishes "that failed" from "that succeeded", and the distinction a
 /// caller can act on is retryable-or-not. A store-level failure is not.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |d| {
+            i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
 fn map_store_error(e: impl std::fmt::Display) -> CacheError {
     let _ = e;
     CacheError::PopulationFailed
@@ -179,45 +270,48 @@ impl<V: ByteValue> CacheTier<V> for L5OxigraphBackend<V> {
         &self,
         key: &KeyRef<'_>,
         value: V,
-        _ttl: Option<std::time::Duration>,
+        ttl: Option<std::time::Duration>,
     ) -> Result<(), CacheError> {
         let bytes = value.encode_bytes()?;
         let subject = Self::subject_for(key)?;
         let predicate = Self::value_predicate()?;
         let object = Literal::new_simple_literal(hex_encode(&bytes));
+        let expiry_ms: i64 = ttl.map_or(0, |t| {
+            now_millis()
+                .saturating_add(i64::try_from(t.as_millis()).unwrap_or(i64::MAX))
+                .max(1)
+        });
 
         // Store takes borrowed refs, so the parts are bound first and the quad
-        // is assembled from them. Replace-then-insert: re-setting a key must not
-        // accumulate quads for the same subject.
+        // is assembled from them. Remove-then-insert: every quad for this
+        // subject goes first, then the new one lands — so a re-set replaces
+        // rather than accumulates. (An earlier version removed only the new
+        // quad before inserting it; `Store::remove` matches an exact quad,
+        // so a changed value left the stale quad behind and `get` could
+        // return it. See `remove_all_for`.)
+        self.remove_all_for(&subject)?;
         let quad = QuadRef::new(
             subject.as_ref(),
             predicate.as_ref(),
             object.as_ref(),
             GraphNameRef::DefaultGraph,
         );
-        self.store.remove(quad).map_err(map_store_error)?;
         self.store.insert(quad).map_err(map_store_error)?;
+        let expiry_pred = Self::expiry_predicate()?;
+        let expiry_obj = Literal::new_simple_literal(expiry_ms.to_string());
+        let expiry_quad = QuadRef::new(
+            subject.as_ref(),
+            expiry_pred.as_ref(),
+            expiry_obj.as_ref(),
+            GraphNameRef::DefaultGraph,
+        );
+        self.store.insert(expiry_quad).map_err(map_store_error)?;
         Ok(())
     }
 
     async fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError> {
         let subject = Self::subject_for(key)?;
-        let pattern_subject: NamedOrBlankNode = subject.into();
-        // The iterator itself is infallible; individual items may not be. A quad
-        // that cannot be read back cannot be removed either, so surface it
-        // rather than silently skipping and leaving the entry behind.
-        let mut to_remove: Vec<Quad> = Vec::new();
-        for found in self
-            .store
-            .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
-        {
-            to_remove.push(found.map_err(map_store_error)?);
-        }
-        for q in &to_remove {
-            // `remove` borrows: `From<&Quad> for QuadRef` is the conversion.
-            self.store.remove(q).map_err(map_store_error)?;
-        }
-        Ok(())
+        self.remove_all_for(&subject)
     }
 
     async fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError> {

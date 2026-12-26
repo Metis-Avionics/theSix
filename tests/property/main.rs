@@ -68,6 +68,19 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
+/// A ladder of `bound` rungs, each claiming its own position. (L0 stubs
+/// at every index were positional substitution, which construction now
+/// refuses.)
+fn ladder(bound: usize) -> Vec<Arc<dyn CacheTier<String>>> {
+    (0..bound)
+        .map(|i| {
+            Arc::new(thesix::TestTier::<String>::new(
+                TierId::from_usize(i).expect("rung index"),
+            )) as Arc<dyn CacheTier<String>>
+        })
+        .collect()
+}
+
 fn manager() -> Arc<thesix::CacheManager<String, String, thesix::DefaultPolicy>> {
     manager_from_parts(
         thesix::DefaultPolicy,
@@ -240,15 +253,9 @@ proptest! {
     testkit::proves!("acid.consistency.authority_inversion", "no_authority_inversion");
 
         let rt = runtime();
-        let mut tiers: Vec<Arc<dyn CacheTier<String>>> = Vec::new();
-        for i in 0..7 {
-            if bound.get(i).copied().unwrap_or(false) {
-                tiers.push(Arc::new(L0Stub::<String>::new()));
-            } else {
-                // A shorter vector leaves the upper rungs unbound.
-                break;
-            }
-        }
+        // A shorter vector leaves the upper rungs unbound.
+        let bound_count = bound.iter().take_while(|b| **b).count();
+        let tiers = ladder(bound_count);
         let m = testkit::manager_from_tiers(
             thesix::DefaultPolicy,
             tiers,
@@ -445,9 +452,7 @@ proptest! {
     fn no_capability_misreporting(bound in 0usize..8) {
     testkit::proves!("acid.durability.false_durability_claims", "no_capability_misreporting", "no_false_durability");
 
-        let tiers: Vec<Arc<dyn CacheTier<String>>> = (0..bound)
-            .map(|_| Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>)
-            .collect();
+        let tiers = ladder(bound);
         let m = testkit::manager_from_tiers(
             thesix::DefaultPolicy,
             tiers,
@@ -674,9 +679,7 @@ fn continuity_never_claims_an_unbound_rung_is_healthy() {
     testkit::proves!("capabilities.unbound_rung_is_substituted");
 
     for bound in 0..8usize {
-        let tiers: Vec<Arc<dyn CacheTier<String>>> = (0..bound)
-            .map(|_| Arc::new(L0Stub::<String>::new()) as Arc<dyn CacheTier<String>>)
-            .collect();
+        let tiers = ladder(bound);
         let m =
             testkit::manager_from_tiers(thesix::DefaultPolicy, tiers, Duration::from_millis(50));
         let report = m.continuity();
@@ -713,4 +716,71 @@ async fn corruption_is_never_swallowed() {
         }
     }
     let _ = FaultClass::Corruption;
+}
+
+// ---------------------------------------------------------------------------
+// determinism (2026-12-19 unhappy-path audit: no property asserted it)
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, max_shrink_iters: 1024, ..ProptestConfig::default() })]
+
+    /// The same operation sequence replayed on two fresh managers must produce
+    /// the same observable outcomes, key by key. The nine contract invariants
+    /// compare the manager against a model; none compared the manager against
+    /// itself, so a hash-seed- or iteration-order-dependent divergence (the
+    /// class that breaks Merkle roots, gate baselines and reproducible
+    /// reports downstream) had no proving test. Restricted to
+    /// set/get/invalidate/remove: fetch and promote carry timing/placement
+    /// surfaces whose agreement is a different property.
+    #[test]
+    fn replaying_the_same_operations_on_fresh_managers_agrees(
+        ops in prop::collection::vec(
+            prop_oneof![
+                3 => (key_gen(), "[a-z]{1,6}").prop_map(|(k, v)| Op::Set(k, v)),
+                3 => key_gen().prop_map(Op::Get),
+                1 => key_gen().prop_map(Op::Invalidate),
+                1 => key_gen().prop_map(Op::Remove),
+            ],
+            1..24,
+        )
+    ) {
+        let rt = runtime();
+        let run = |ops: Vec<Op>| {
+            let m = manager();
+            let ctx = test_ctx();
+            rt.block_on(async move {
+                let mut outcomes: Vec<String> = Vec::new();
+                let mut keys: std::collections::BTreeSet<String> = Default::default();
+                for op in &ops {
+                    match op {
+                        Op::Set(k, v) => {
+                            keys.insert(k.clone());
+                            outcomes.push(format!("set:{:?}", m.set(k, v.clone(), &ctx).await.map(|_| ())));
+                        }
+                        Op::Get(k) => {
+                            keys.insert(k.clone());
+                            outcomes.push(format!("get:{:?}", m.get(k, &ctx).await));
+                        }
+                        Op::Invalidate(k) => {
+                            keys.insert(k.clone());
+                            outcomes.push(format!("inv:{:?}", m.invalidate(k, &ctx).await.map(|_| ())));
+                        }
+                        Op::Remove(k) => {
+                            keys.insert(k.clone());
+                            outcomes.push(format!("rm:{:?}", m.remove(k, &ctx).await.map(|_| ())));
+                        }
+                        Op::Fetch(..) | Op::Promote(_) => unreachable!("strategy excludes these"),
+                    }
+                }
+                for k in &keys {
+                    outcomes.push(format!("final:{k}:{:?}", m.get(k, &ctx).await));
+                }
+                outcomes
+            })
+        };
+        let first = run(ops.clone());
+        let second = run(ops);
+        prop_assert_eq!(first, second, "identical replays diverged");
+    }
 }

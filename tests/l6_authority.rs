@@ -100,12 +100,25 @@ impl Counters {
     fn l6_removes(&self) -> usize {
         self.removes[TierId::L6.as_usize()].load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn l5_writes(&self) -> usize {
+        self.writes[TierId::L5.as_usize()].load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn l5_removes(&self) -> usize {
+        self.removes[TierId::L5.as_usize()].load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Seven recording tiers, so every rung is observable and the tripwires below
 /// have a real control: if nothing is ever written anywhere, the "L6 was not
 /// written" assertion would pass for the wrong reason.
 fn harness() -> Harness {
+    harness_with(TierId::L6)
+}
+
+/// The same harness, with the manager's authority configured to `authority`.
+/// The default manager is L6-authority; this is how the L5-promotion
+/// configuration is built.
+fn harness_with(authority: TierId) -> Harness {
     let counters = Counters::new();
     let tiers: Vec<Arc<dyn CacheTier<String>>> = (0..7)
         .map(|i| {
@@ -119,18 +132,22 @@ fn harness() -> Harness {
         .collect();
     let pool = MemoryPool::new(1024).expect("pool");
     Harness {
-        manager: Arc::new(CacheManager::new(
-            DefaultPolicy,
-            Cachelito::new(),
-            TierRegistry::new(),
-            tiers,
-            pool,
-        )),
+        manager: Arc::new(
+            CacheManager::new(
+                DefaultPolicy,
+                Cachelito::new(),
+                TierRegistry::new(),
+                tiers,
+                pool,
+            )
+            .with_authority(authority),
+        ),
         counters,
     }
 }
 
 /// A blind put never reaches L6, whatever the policy resolves to.
+/// mitred: T1190, CWE-89
 #[tokio::test]
 async fn put_never_writes_l6_authority() {
     let h = harness();
@@ -154,6 +171,7 @@ async fn put_never_writes_l6_authority() {
 }
 
 /// Invalidation clears cache rungs and leaves the authority alone.
+/// mitred: T1190, CWE-89
 #[tokio::test]
 async fn invalidate_skips_l6_authority() {
     let h = harness();
@@ -188,6 +206,7 @@ async fn invalidate_skips_l6_authority() {
 
 /// The ladder must not offer L6 as a fallback rung even when every cache tier
 /// is unavailable.
+/// mitred: T1190, CWE-89
 #[test]
 fn ladder_never_selects_l6() {
     assert_eq!(
@@ -310,5 +329,138 @@ async fn an_allowed_write_still_avoids_l6() {
         counters.l6_writes(),
         0,
         "an approved write reached the authority tier"
+    );
+}
+
+/// L5 promoted to authority: the manager reports L5 as authority, L4 as the
+/// last cache rung, and stamps AUTHORITATIVE on L5 — and only on L5.
+/// mitred: T1190, CWE-89
+#[test]
+fn l5_can_be_promoted_to_authority() {
+    testkit::proves!("authority.l5.role", "authority.l5.promotable_to_authority");
+
+    let h = harness_with(TierId::L5);
+    assert_eq!(h.manager.authority_tier(), TierId::L5);
+    assert_eq!(h.manager.last_cache_tier(), TierId::L4);
+    let caps = h.manager.capabilities();
+    assert!(
+        caps[&TierId::L5].is_authoritative(),
+        "promoted L5 must claim authority"
+    );
+    assert!(
+        !caps[&TierId::L6].is_authoritative(),
+        "L6 is no longer authority once L5 is promoted"
+    );
+    assert!(!caps[&TierId::L4].is_authoritative());
+}
+
+/// The authority tripwires, under the promoted configuration: a blind put
+/// never reaches L5, and invalidation never clears it.
+/// mitred: T1190, CWE-89
+#[tokio::test]
+async fn l5_authority_is_never_blind_written_or_invalidated() {
+    testkit::proves!("authority.l5.promotable_to_authority");
+
+    let h = harness_with(TierId::L5);
+    for i in 0..8 {
+        let key = format!("k{i}");
+        let _ = h.manager.set(&key, "v".to_string(), &test_ctx()).await;
+    }
+    assert_eq!(
+        h.counters.l5_writes(),
+        0,
+        "a set reached the promoted authority tier: L5 must never receive a blind put"
+    );
+    assert!(
+        h.counters.total_writes() > 0,
+        "sanity: no rung recorded a write, so the L5 assertion above is vacuous"
+    );
+
+    h.manager
+        .set(&"doomed".to_string(), "v".to_string(), &test_ctx())
+        .await
+        .expect("seed must succeed");
+    let removes_before = h.counters.total_removes();
+    h.manager
+        .remove(&"doomed".to_string(), &test_ctx())
+        .await
+        .expect("remove must succeed");
+    assert_eq!(
+        h.counters.l5_removes(),
+        0,
+        "invalidation reached the promoted authority tier"
+    );
+    assert!(
+        h.counters.total_removes() > removes_before,
+        "sanity: no cache rung was cleared, so the L5 skip assertion is vacuous"
+    );
+}
+
+/// Promotion moves the ladder bound: L5 leaves the cache ladder and L4 is
+/// the last cache rung, so no rung scan can reach the promoted rung.
+#[test]
+fn l5_authority_ladder_stops_at_l4() {
+    testkit::proves!("authority.l5.last_cache_rung");
+
+    assert_eq!(TierId::last_cache_for(TierId::L5), TierId::L4);
+    assert_eq!(TierId::last_cache_for(TierId::L6), TierId::L5);
+    let ladder = thesix::policy::cache_ladder_for(TierId::L4);
+    assert_eq!(
+        ladder,
+        vec![TierId::L0, TierId::L1, TierId::L2, TierId::L3, TierId::L4]
+    );
+    assert!(
+        !TierId::L5.is_cache_rung_under(TierId::L4),
+        "L5 must not be a cache rung once promoted"
+    );
+    assert!(TierId::L4.is_cache_rung_under(TierId::L4));
+    assert!(TierId::L5.is_authority_rung_for(TierId::L5));
+    assert!(!TierId::L6.is_authority_rung_for(TierId::L5));
+}
+
+/// A cache rung cannot be made authority. This must fail at construction,
+/// not at the first write that lands on it.
+#[test]
+#[should_panic(expected = "authority must be an authority candidate")]
+fn with_authority_rejects_a_cache_rung() {
+    let _ = harness_with(TierId::L2);
+}
+
+/// L6 remains the default: a manager built without `with_authority` is
+/// L6-authority with L5 as the last cache rung.
+#[test]
+fn l6_remains_the_default_authority() {
+    let h = harness();
+    assert_eq!(h.manager.authority_tier(), TierId::L6);
+    assert_eq!(h.manager.last_cache_tier(), TierId::L5);
+}
+
+/// The expiry sweep spares a promoted L5 exactly as it spares L6: authority
+/// data is revalidated by its owning path, never by a maintenance pass.
+#[test]
+fn expiry_sweep_spares_a_promoted_l5_authority() {
+    testkit::proves!("autonomy.sweeps.expired_sweep_spares_the_authority_rung");
+
+    use thesix::{EntryState, IntentKind};
+    let cachelito = Cachelito::new().with_authority(TierId::L5);
+    for (key, tier) in [("a-cache-rung", TierId::L2), ("the-authority", TierId::L5)] {
+        let token = cachelito
+            .prepare(key.as_bytes(), None, tier, IntentKind::Write)
+            .expect("prepare");
+        cachelito
+            .commit(&token, Some(std::time::Duration::from_millis(1)))
+            .expect("commit");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    assert_eq!(
+        cachelito.sweep_expired(),
+        1,
+        "only the cache-rung entry may be demoted"
+    );
+    assert_eq!(
+        cachelito.peek(b"the-authority").expect("peek").state,
+        EntryState::Ready,
+        "an authority entry is revalidated by its owning path, not by a sweep"
     );
 }

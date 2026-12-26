@@ -6,11 +6,13 @@
 //! something observable, not against the claim itself.
 //!
 //! Three of these tests replace ones that could not fail. `is_native()` answered
-//! `true` for Postgres, RocksDb, Neo4j, Helix and Moka — backends the crate does
-//! not contain — and `backend_classification_is_explicit` asserted that answer,
-//! manufacturing assurance for stores that do not exist. The replacement asks
-//! whether *code* backs the variant, and the feature-gated tests now actually
-//! construct the backend instead of asserting on enum constants.
+//! `true` for Postgres, RocksDb, Neo4j, Helix and Moka — backends the crate did
+//! not contain at the time — and `backend_classification_is_explicit` asserted
+//! that answer, manufacturing assurance for stores that do not exist. The
+//! replacement asks whether *code* backs the variant, and the feature-gated
+//! tests now actually construct the backend instead of asserting on enum
+//! constants. Postgres, Helix and Moka have since gained real implementations
+//! (see `BackendKind::is_implemented`); only RocksDb and Neo4j are still absent.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,23 +45,47 @@ fn capabilities_cover_every_rung() {
     }
 }
 
-/// L0-L2 do their declared job; L3-L5 are fallbacks that store but claim nothing
-/// richer. The anti-vacuity control: `is_bound()` must be true, so this cannot
-/// pass by everything being reported unbound.
+/// L0 is the plain in-memory rung and L1 is a real bounded LRU, always on;
+/// L2 is Moka when the feature is on and a plain fallback without it.
+/// L3-L5 are fallbacks that store but claim nothing richer. The anti-vacuity
+/// control: `is_bound()` must be true, so this cannot pass by everything
+/// being reported unbound.
 #[test]
 fn default_build_reports_fallbacks_not_rich_backends() {
     testkit::proves!("capabilities.must_distinguish.fallback_from_authority");
 
     let c = caps::<String>();
-    for id in [TierId::L0, TierId::L1, TierId::L2] {
+    // L0: plain in-memory. L1: real bounded LRU — it is not a fallback, it
+    // is the rung doing its declared job, so it reports `Lru`, not `InMemory`.
+    for (id, backend) in [
+        (TierId::L0, BackendKind::InMemory),
+        (TierId::L1, BackendKind::Lru),
+    ] {
         let cap = c[&id];
-        assert_eq!(cap.backend, BackendKind::InMemory, "{id}");
+        assert_eq!(cap.backend, backend, "{id}");
         assert!(cap.flags.contains(CapabilityFlags::IN_MEMORY), "{id}");
         assert!(cap.flags.contains(CapabilityFlags::VOLATILE), "{id}");
         assert_eq!(cap.state, OperationalState::Healthy, "{id}");
         assert!(
             cap.is_bound(),
             "{id} must be bound for this test to mean anything"
+        );
+    }
+    // L2 without the `moka` feature is a fallback, exactly like L3-L5; with
+    // the feature it is the real Moka tier.
+    #[cfg(not(feature = "moka"))]
+    let l2_backend = BackendKind::InMemoryFallback;
+    #[cfg(feature = "moka")]
+    let l2_backend = BackendKind::Moka;
+    {
+        let cap = c[&TierId::L2];
+        assert_eq!(cap.backend, l2_backend, "L2");
+        assert!(cap.flags.contains(CapabilityFlags::IN_MEMORY), "L2");
+        assert!(cap.flags.contains(CapabilityFlags::VOLATILE), "L2");
+        assert_eq!(cap.state, OperationalState::Healthy, "L2");
+        assert!(
+            cap.is_bound(),
+            "L2 must be bound for this test to mean anything"
         );
     }
     for id in [TierId::L3, TierId::L4, TierId::L5] {
@@ -124,24 +150,32 @@ fn no_rung_claims_an_unimplemented_backend() {
 /// Unimplemented variants exist in the enum so the vocabulary is complete, but
 /// they must not be answerable as "native". This is a table test on purpose: the
 /// answer is a classification, and the classification is the thing under test.
+///
+/// `is_implemented` answers "is there code", not "is the feature enabled in
+/// this build" — so `Moka`, `Postgres` and `Helix` are `true` here even in a
+/// default-features build, because their feature-gated implementations exist.
+/// Only `RocksDb` and `Neo4j` have no code at all.
 #[test]
 fn backend_classification_matches_implementation() {
     for (kind, implemented) in [
         (BackendKind::InMemory, true),
+        (BackendKind::Lru, true),
         (BackendKind::InMemoryFallback, true),
         (BackendKind::Redis, true),
         (BackendKind::Sled, true),
         (BackendKind::Oxigraph, true),
         (BackendKind::Origin, true),
         (BackendKind::Test, true),
+        // Real, feature-gated implementations: code exists, feature or not.
+        (BackendKind::Moka, true),
+        (BackendKind::Postgres, true),
+        (BackendKind::Helix, true),
         // Not a backend: it is the marker for "nothing here".
         (BackendKind::Unavailable, false),
-        // Named but absent. These five are what `is_native()` used to bless.
-        (BackendKind::Moka, false),
+        // Named but absent. These two are what `is_native()` used to bless
+        // alongside the three above, before any of them had code.
         (BackendKind::RocksDb, false),
-        (BackendKind::Postgres, false),
         (BackendKind::Neo4j, false),
-        (BackendKind::Helix, false),
     ] {
         assert_eq!(
             kind.is_implemented(),

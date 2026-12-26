@@ -23,7 +23,7 @@ impl IdentityContext {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        !self.principal.is_empty()
+        !self.principal.trim().is_empty()
     }
 }
 
@@ -81,5 +81,16 @@ impl Default for CacheContext {
 impl From<IdentityContext> for CacheContext {
     fn from(identity: IdentityContext) -> Self {
         CacheContext::new(identity)
+    }
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    #[test]
+    fn failopen_whitespace_principal_is_not_authenticated() {
+        assert!(!IdentityContext::new("   ".into(), vec![], "t".into()).is_authenticated());
+        assert!(IdentityContext::new(" leo ".into(), vec![], "t".into()).is_authenticated());
     }
 }

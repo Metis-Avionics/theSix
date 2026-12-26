@@ -322,8 +322,7 @@ impl RingTelemetry {
     pub fn records(&self) -> Vec<OperationRecord> {
         self.buf
             .lock()
-            .map(|b| b.iter().copied().collect())
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |b| b.iter().copied().collect())
     }
 
     /// Records whose key digest matches. Used by tests to prove a specific

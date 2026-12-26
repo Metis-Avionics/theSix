@@ -81,6 +81,16 @@
 //! control-plane call is synchronous and returns an owned snapshot, so
 //! no shard guard can be held across an `.await` by construction.
 //!
+//! # Crate-root hub — by design
+//!
+//! `lib.rs` re-exports the crate's public API, so the dependency graph
+//! records it as the highest fan-in / fan-out module (32 in, 12 out in the
+//! 2026-12-10 threat-graph run). That is structural, not a coupling defect:
+//! every module's public items route through the root by definition, and
+//! splitting the root would break the public API surface the contract
+//! promises. The `mitred` gate records the hub and fails only on *growth*
+//! past the recorded baseline, not on the hub's existence.
+//!
 //! # Atomicity, concretely
 //!
 //! ```text
@@ -232,6 +242,10 @@ pub use tier::{
 pub use tier::backends::L3RedisBackend;
 #[cfg(feature = "sled")]
 pub use tier::backends::L4SledBackend;
+#[cfg(feature = "helix")]
+pub use tier::backends::L5HelixBackend;
 #[cfg(feature = "oxigraph")]
 pub use tier::backends::L5OxigraphBackend;
-pub use tier::backends::{ByteValue, L5OriginBackend, OriginFetcher, OriginWriter};
+#[cfg(feature = "postgres")]
+pub use tier::backends::L6PostgresBackend;
+pub use tier::backends::{ByteValue, L5OriginBackend, MAX_VALUE_SIZE, OriginFetcher, OriginWriter};

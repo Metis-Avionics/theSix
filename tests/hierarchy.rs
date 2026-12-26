@@ -47,3 +47,32 @@ async fn test_tier_traversal() {
         snapshot.tier
     );
 }
+
+/// The L0/L1/L2 split, at the capability surface: three rungs, three
+/// backends, three different answers to "what are you bound to". Before
+/// this change all three reported `InMemory` over identical sharded stubs.
+#[test]
+fn l0_l1_l2_report_distinct_backends() {
+    use thesix::{BackendKind, CacheTier, L0Stub, L1Stub, L2Stub};
+    assert_eq!(L0Stub::<String>::new().backend(), BackendKind::InMemory);
+    assert_eq!(L1Stub::<String>::new().backend(), BackendKind::Lru);
+    #[cfg(feature = "moka")]
+    assert_eq!(L2Stub::<String>::new().backend(), BackendKind::Moka);
+    #[cfg(not(feature = "moka"))]
+    assert_eq!(
+        L2Stub::<String>::new().backend(),
+        BackendKind::InMemoryFallback,
+        "without the moka feature L2 is the fallback and must say so"
+    );
+    for kind in [
+        BackendKind::Lru,
+        BackendKind::Moka,
+        BackendKind::Helix,
+        BackendKind::Postgres,
+    ] {
+        assert!(
+            kind.is_implemented(),
+            "{kind} has an implementation in this crate now"
+        );
+    }
+}

@@ -208,6 +208,17 @@ impl OperationalState {
         }
     }
 
+    /// Derive from recorded consecutive failures: a backend that has been
+    /// failing must not keep reporting Healthy in its capability.
+    #[must_use]
+    pub const fn from_failures(consecutive_failures: u64) -> Self {
+        match consecutive_failures {
+            0 => Self::Healthy,
+            1..=4 => Self::Degraded,
+            _ => Self::Unavailable,
+        }
+    }
+
     /// Whether operations are expected to succeed right now.
     #[must_use]
     pub fn is_serving(self) -> bool {

@@ -1,0 +1,122 @@
+# Attack surface — theSix scope ONLY.
+#
+# Extracted from the multi-repo mitred PoC surface
+# (~/workspace/metis/threat-graph/surface.yaml, 2026-12-10), keeping only
+# entries whose code and tests live in this repo. theDAF / daf-ts entries
+# (http-query, http-mutate, http-auth, http-headers, ffi-abi, rig-agents,
+# crypto-pqc, messaging, session-replay, db-daf-rls-resources) belong to
+# those repos' gates, not this one.
+#
+# Every ATT&CK / CAPEC / CWE id is validated against the vendored pinned
+# data (mitred/data/normalized/: ATT&CK 20.1, CAPEC 3.9, CWE 5.0) by
+# validate_surface.py — an id that does not exist in the data fails the run.
+# `tests` lists only test fn names actually found in this repo (grep-verified
+# by the same script); an empty list is an honest gap, not a pass.
+#
+# A test listed here with a live-service note (HelixDB / Postgres) is
+# env-gated: it runs only when its THESIX_*_URL is set. "Covered" here means
+# a named test exists for the entry, per the PoC's definition — not that the
+# test runs in the default CI pass. The live tests skip without a service.
+version: 1
+generated_from_code_on: "2026-12-10"
+
+entries:
+  - id: sql-postgres
+    entry_point: "L6 Postgres authority, sqlx parameterised queries (l6_postgres.rs)"
+    code: "src/tier/backends/l6_postgres.rs:143-290"
+    description: "All queries use $1 bound params; no string-built SQL. RLS: theSix thesix_authority has NO tenant_id column so no tenant-keyed RLS can be expressed there — see db_elements. Cross-repo evidence only: daf-cache rls_tests.rs proves the parameterised-query + RLS pattern on the DAF side; theSix has no injection test of its own, so this entry is uncovered here."
+    attack: [T1190]
+    capec: [CAPEC-66]
+    cwe: [CWE-89]
+    tests: []
+
+  - id: cypher-helix
+    entry_point: "L5 HelixDB Cypher via POST /v2/cypher (l5_helix.rs)"
+    code: "src/tier/backends/l5_helix.rs:224-290"
+    description: "Cypher uses $key bound parameter, key hex-encoded; ENTRY_LABEL is a const, not user input. http:// only, no TLS yet. Live test is env-gated (THESIX_HELIX_URL)."
+    attack: [T1190]
+    capec: []
+    cwe: [CWE-943]
+    tests:
+      - { name: test_l5_helix_live_roundtrip, file: tests/backends.rs }
+
+  - id: sparql-oxigraph
+    entry_point: "L5 Oxigraph in-process Store, SPARQL SELECT only (l5_oxigraph.rs)"
+    code: "src/tier/backends/l5_oxigraph.rs:91-270"
+    description: "Keys become hex-encoded URNs; no user-supplied SPARQL reaches the store. Quad-accumulation bug on re-set was fixed (remove_all_for), proven by the overwrite test below."
+    attack: [T1190]
+    capec: []
+    cwe: [CWE-943]
+    tests:
+      - { name: overwrite_replaces_rather_than_accumulates, file: tests/oxigraph_backend.rs }
+
+  - id: redis-plaintext
+    entry_point: "L3 Redis backend (l3_redis.rs); rediss:// normalised but no TLS backend"
+    code: "src/tier/backends/l3_redis.rs:31-43"
+    description: "Credentials/values in cleartext on the wire until the TLS phase lands. No test coverage."
+    attack: [T1040, T1557]
+    capec: []
+    cwe: [CWE-319]
+    tests: []
+
+  - id: cache-tenant
+    entry_point: "CacheManager tenant framing (L0-L6, all tiers)"
+    code: "src/manager.rs; src/tier/backends/*.rs"
+    description: "Tenant framing in key bytes; cross-tenant isolation proven by theSix security suite. Tests carry the /// mitred: T1005, CWE-200 annotation (see AGENTS.md)."
+    attack: [T1005]
+    capec: []
+    cwe: [CWE-200]
+    tests:
+      - { name: tenants_do_not_share_entries, file: tests/security/main.rs }
+      - { name: one_tenant_cannot_overwrite_another, file: tests/security/main.rs }
+      - { name: invalidation_does_not_cross_tenants, file: tests/security/main.rs }
+      - { name: tenant_framing_is_unambiguous, file: tests/security/main.rs }
+      - { name: keys_within_a_tenant_are_isolated, file: tests/security/main.rs }
+      - { name: the_control_plane_partitions_by_tenant, file: tests/security/main.rs }
+      - { name: errors_carry_no_payload_or_key, file: tests/security/main.rs }
+      - { name: telemetry_carries_no_payload_and_no_key, file: tests/security/main.rs }
+      - { name: a_corrupt_value_is_never_served, file: tests/security/main.rs }
+      - { name: colliding_keys_do_not_alias, file: tests/security/main.rs }
+      - { name: anonymous_callers_are_refused_before_any_state_is_touched, file: tests/security/main.rs }
+      - { name: a_refused_request_leaves_no_residue, file: tests/security/main.rs }
+      - { name: a_poisoned_shard_is_not_reachable, file: tests/security/main.rs }
+
+  - id: xtask-cli
+    entry_point: "xtask CLI (gates/run/contract/list/deferred/show/toolchain/layers)"
+    code: "xtask/src/main.rs:64-100"
+    description: "Local-operator trust boundary; clap parsing. No remote input. Argument-injection class only. No test coverage."
+    attack: [T1059]
+    capec: []
+    cwe: [CWE-88]
+    tests: []
+
+  - id: supply-chain
+    entry_point: "Dependencies (Cargo.lock); publish gate cargo-deny"
+    code: "Cargo.lock"
+    description: "Compromise via a dependency. Covered by the publish-gate deny check, not by unit tests."
+    attack: [T1195]
+    capec: []
+    cwe: [CWE-829]
+    tests: []
+
+db_elements:
+  - id: db-thesix-authority
+    element: "Postgres table thesix_authority (L6, l6_postgres.rs)"
+    finding: "tenant_id column derived from the framed key on every write; every query scopes on key AND tenant_id; row-level security ENABLED and FORCED with a tenant_isolation policy (tenant_id = current_setting('app.tenant_id', true)), set per-transaction via set_config by authorize_tenant_tx. Cross-tenant isolation proven by the live test test_l6_postgres_live_authority_roundtrip (2026-12-11). See src/tier/backends/l6_postgres.rs."
+    rls_mapped: true
+  - id: db-helix-thesixentry
+    element: "HelixDB ThesixEntry nodes (key hex, value hex, expiry millis)"
+    finding: "No per-node tenant field observed in the tier shape; tenant isolation relies on framed keys. No HelixDB-side authz. See src/tier/backends/l5_helix.rs."
+    rls_mapped: false
+  - id: db-oxigraph-entry
+    element: "Oxigraph quads urn:thesix:entry:<hex> / urn:thesix:value / hex literal"
+    finding: "In-process Store, no auth; tenant isolation via framed subject. No SPARQL authz layer. See src/tier/backends/l5_oxigraph.rs."
+    rls_mapped: false
+  - id: db-redis-keys
+    element: "Redis keys (tenant-framed, L3)"
+    finding: "No Redis ACLs observed in the tier; isolation via key framing. No TLS."
+    rls_mapped: false
+  - id: db-sled-records
+    element: "Sled records (L4, local file)"
+    finding: "File-permission boundary only; isolation via key framing."
+    rls_mapped: false

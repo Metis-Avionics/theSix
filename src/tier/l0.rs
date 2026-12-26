@@ -1,3 +1,20 @@
+//! L0: request-local rung.
+//!
+//! The hottest, shortest-lived rung. "Request-local" describes its *role* in
+//! the hierarchy — the first place a value lands, and the first place it is
+//! looked for — not a storage mechanism: this tier is a fixed-capacity,
+//! sharded in-memory table shared by the manager that owns it, not
+//! thread-local storage. True per-request scoping belongs to the caller (a
+//! short TTL, or a manager whose lifetime is the request); claiming this
+//! table were request-scoped would be a lie about who can see its entries.
+//!
+//! What distinguishes L0 from L1/L2 is the absence of a replacement policy:
+//! no LRU, no admission control, just a bounded table whose eviction
+//! candidate is a rotating cursor. A value that survives here does so
+//! because nothing pushed it out, not because it proved itself hot —
+//! proving hotness is L1's (recency) and L2's (admission) job.
+
+use crate::error::CacheError;
 use crate::integrity::IntegrityCheck;
 use crate::tier::TierId;
 use crate::tier::sharded_stub::ShardedTierStub;
@@ -13,6 +30,20 @@ impl<V> L0Stub<V> {
         L0Stub {
             inner: ShardedTierStub::new(),
         }
+    }
+
+    /// Fallible constructor with an explicit per-shard capacity.
+    ///
+    /// Total capacity is `DEFAULT_SHARDS * capacity_per_shard`. Returns
+    /// `Err(CacheError::ConfigurationError)` on zero capacity or pool
+    /// failure, matching [`L3Stub::with_capacity`](crate::tier::l3::L3Stub::with_capacity).
+    pub fn with_capacity(capacity_per_shard: usize) -> Result<Self, CacheError> {
+        Ok(L0Stub {
+            inner: ShardedTierStub::with_shards(
+                crate::tier::sharded_stub::DEFAULT_SHARDS,
+                capacity_per_shard,
+            )?,
+        })
     }
 }
 

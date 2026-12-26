@@ -358,3 +358,86 @@ fn an_entry_is_never_claimed_while_prepared() {
         assert!(!first && !second, "a prepared entry was claimable at all");
     });
 }
+
+/// Eviction reservation, mirroring the contract rule
+/// (`engineering.eviction_is_control_plane_authorised`): the control plane
+/// admits eviction only for a Ready, unowned, intent-free entry, and the
+/// generation advances before the slot is dropped so a stale token minted
+/// against the old occupant can never commit into the new one.
+fn reserve_eviction(shard: &Shard, entry: &ModelEntry) -> bool {
+    let _guard = shard.lock().expect("shard lock");
+    if entry.state.load(Ordering::Acquire) != READY
+        || entry.owner.load(Ordering::Acquire)
+        || entry.intent.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    entry.generation.fetch_add(1, Ordering::AcqRel);
+    entry.state.store(ABSENT, Ordering::Release);
+    true
+}
+
+/// Unhappy path (2026-12-19): eviction racing a commit. While the entry is
+/// Prepared (owned, intent set) eviction must not be admitted; it may only
+/// win by arriving after the commit has settled the entry Ready, in which
+/// case the generation has advanced past the committed token. The commit
+/// itself must never lose. The sequential halves are covered in
+/// tests/concurrency.rs (B17); this is the exhaustive-interleaving half.
+#[test]
+fn eviction_never_wins_against_a_commit() {
+    testkit::proves!("engineering.eviction_is_control_plane_authorised");
+    require_loom!();
+    loom::model(|| {
+        let entry = Arc::new(ModelEntry::new());
+        let shard: Arc<Shard> = Arc::new(Mutex::new(()));
+        assert!(claim(&shard, &entry, 0));
+        let generation = prepare(&shard, &entry).expect("prepare");
+
+        let (e1, s1) = (Arc::clone(&entry), Arc::clone(&shard));
+        let (e2, s2) = (Arc::clone(&entry), Arc::clone(&shard));
+        let committer = thread::spawn(move || commit(&s1, &e1, generation));
+        let evictor = thread::spawn(move || reserve_eviction(&s2, &e2));
+        let committed = committer.join().expect("join");
+        let evicted = evictor.join().expect("join");
+        assert!(committed, "the commit lost to a racing eviction");
+        if evicted {
+            // Admitted only after the commit settled: slot dropped and the
+            // generation advanced past the committed token, so that token
+            // can never commit again into a future occupant.
+            assert_eq!(entry.state.load(Ordering::SeqCst), ABSENT);
+            assert_eq!(entry.generation.load(Ordering::SeqCst), generation + 1);
+            assert!(!commit(&shard, &entry, generation));
+        } else {
+            assert_eq!(entry.state.load(Ordering::SeqCst), READY);
+            assert_eq!(entry.generation.load(Ordering::SeqCst), generation);
+        }
+    });
+}
+
+/// Two evictors racing one Ready entry: exactly one is admitted and the
+/// generation advances exactly once, before the slot drops.
+#[test]
+fn two_evictors_admit_exactly_one() {
+    testkit::proves!("engineering.eviction_is_control_plane_authorised");
+    require_loom!();
+    loom::model(|| {
+        let entry = Arc::new(ModelEntry::new());
+        let shard: Arc<Shard> = Arc::new(Mutex::new(()));
+        assert!(claim(&shard, &entry, 0));
+        let generation = prepare(&shard, &entry).expect("prepare");
+        assert!(commit(&shard, &entry, generation));
+
+        let (e1, s1) = (Arc::clone(&entry), Arc::clone(&shard));
+        let (e2, s2) = (Arc::clone(&entry), Arc::clone(&shard));
+        let a = thread::spawn(move || reserve_eviction(&s1, &e1));
+        let b = thread::spawn(move || reserve_eviction(&s2, &e2));
+        let wins = u8::from(a.join().expect("join")) + u8::from(b.join().expect("join"));
+        assert_eq!(wins, 1, "eviction admitted {wins} winners");
+        assert_eq!(
+            entry.generation.load(Ordering::SeqCst),
+            generation + 1,
+            "generation must advance exactly once, before the slot drops"
+        );
+        assert_eq!(entry.state.load(Ordering::SeqCst), ABSENT);
+    });
+}

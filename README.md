@@ -164,13 +164,26 @@ it found. The crate itself has no build-script requirement and no `unsafe`.
 
 | Rung | Role | In-memory default | Real backend |
 |---|---|---|---|
-| L0 | request-local | yes | — |
-| L1 | hot-local | yes | — |
-| L2 | local | yes | — |
+| L0 | request-local | yes | — (fixed sharded table; no replacement policy) |
+| L1 | hot-local | yes | `lru` — a real bounded LRU, always on |
+| L2 | local | fallback without the feature | `moka` (feature) — TinyLFU admission + LRU eviction |
 | L3 | distributed | fallback | `redis` (feature) |
 | L4 | persistent | fallback | `sled` (feature) |
-| L5 | origin / graph | fallback | `oxigraph` (feature) |
-| L6 | **authority** | unbound | application-defined |
+| L5 | origin / graph | fallback | `oxigraph` (feature) or `helix` (feature, HelixDB over HTTP) |
+| L6 | **authority** | unbound | `postgres` (feature, sqlx) — or L5 promoted to authority |
+
+L5 may be promoted to authority (`CacheManager::with_authority(TierId::L5)`)
+when Postgres is unavailable — promotion *replaces* L6, dual-authority is undefined, and live reconciliation/quarantine/convergence back to L6 are roadmap (15–25d), not built. HelixDB-as-authority is AP-labelled with silent last-writer-wins conflicts until CAS exists, never CP-equivalent (correction 2026-12-25); the ladder bound then becomes L4 and L5 leaves
+the cache ladder entirely. The HelixDB and Postgres tiers are verified live:
+the HelixDB live round-trip test passed 2026-12-10 against a Podman HelixDB
+(`ghcr.io/helixdb/helixdb:v0.0.22`, `http://localhost:8080`), and the
+Postgres authority path (CAS generations, stale-generation rejection) passed
+a live probe the same day against native PostgreSQL 16.16 — both on the
+dirty `feat/hierarchy-alignment` checkout, so re-run them on clean merged
+main before citing them as certification. Their live tests are gated behind
+`THESIX_HELIX_URL` / `THESIX_PG_URL` and skip without a service. Both stay
+`Delegated`, never `Verified`, until a restart round-trip test exists for
+each (durability across a restart is still unproven).
 
 The L3–L5 defaults store values so the ladder works out of the box, and report
 `BackendKind::InMemoryFallback` — they claim neither `SHARED` nor `PERSISTENT`,

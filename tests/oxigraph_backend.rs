@@ -39,6 +39,15 @@ async fn round_trips_a_value() {
 /// Overwriting must replace, not accumulate. RDF stores happily hold many quads
 /// for one subject, so a naive insert would leave every historical value
 /// readable and make `get` return whichever the store yielded first.
+///
+/// Regression test for a real bug the Python parity worker caught: `set`
+/// used to remove only the *new* quad before inserting it, and oxigraph's
+/// `remove` matches an exact quad — so re-setting with a changed value left
+/// the stale quad behind (2 quads after 2 sets) and `get` could return the
+/// stale first value. The count assertion is the point: `get` alone cannot
+/// prove replacement, because the store may yield the new quad first while
+/// the stale one lingers.
+/// mitred: T1190, CWE-943
 #[tokio::test]
 async fn overwrite_replaces_rather_than_accumulates() {
     let tier: L5OxigraphBackend<Vec<u8>> = L5OxigraphBackend::new().expect("store");
@@ -46,18 +55,50 @@ async fn overwrite_replaces_rather_than_accumulates() {
     tier.set(&key("k"), b"first".to_vec(), None)
         .await
         .expect("set");
+    assert_eq!(
+        tier.quad_count_for_test(&key("k")).expect("count"),
+        2,
+        "one set stores value+expiry quads (failopen sweep: TTL enforced)"
+    );
     tier.set(&key("k"), b"second".to_vec(), None)
         .await
         .expect("set");
-
+    assert_eq!(
+        tier.quad_count_for_test(&key("k")).expect("count"),
+        2,
+        "a re-set must replace value+expiry, not accumulate"
+    );
     assert_eq!(
         tier.get(&key("k")).await.expect("get"),
         Some(b"second".to_vec()),
         "a re-set must be visible, not shadowed by an older quad"
     );
 
+    // A third value, then a re-set of the same value: still exactly one quad.
+    tier.set(&key("k"), b"third".to_vec(), None)
+        .await
+        .expect("set");
+    tier.set(&key("k"), b"third".to_vec(), None)
+        .await
+        .expect("set");
+    assert_eq!(
+        tier.quad_count_for_test(&key("k")).expect("count"),
+        2,
+        "repeated sets must never accumulate quads beyond value+expiry"
+    );
+    assert_eq!(
+        tier.get(&key("k")).await.expect("get"),
+        Some(b"third".to_vec()),
+        "the stale first value must not come back"
+    );
+
     // And removing clears every quad for the subject, not just the first.
     tier.remove(&key("k")).await.expect("remove");
+    assert_eq!(
+        tier.quad_count_for_test(&key("k")).expect("count"),
+        0,
+        "remove must clear the subject entirely"
+    );
     assert!(tier.get(&key("k")).await.expect("get").is_none());
 }
 
@@ -150,4 +191,21 @@ async fn byte_value_passthrough_is_used() {
         .await
         .expect("set");
     assert_eq!(tier.get(&key("z")).await.expect("get"), Some(payload));
+}
+
+/// Failopen sweep: TTL was ignored (`_ttl`), entries never expired.
+#[cfg(feature = "oxigraph")]
+#[tokio::test]
+async fn failopen_oxigraph_ttl_expires() {
+    let tier: L5OxigraphBackend<Vec<u8>> = L5OxigraphBackend::new().expect("store");
+    tier.set(
+        &key("ttl"),
+        b"v".to_vec(),
+        Some(std::time::Duration::from_millis(1)),
+    )
+    .await
+    .expect("set");
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(tier.get(&key("ttl")).await.expect("get"), None);
+    assert!(!tier.contains(&key("ttl")).await.expect("contains"));
 }
