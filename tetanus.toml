@@ -1,0 +1,1434 @@
+# TETANUS -- NASA/JPL's *Power of Ten*, adapted to Rust, enforced as a ratchet.
+#
+# This file is the standard and the evidence that the crate was measured against
+# it. `cargo xtask run tetanus` parses every `.rs` file under `scan_roots` and
+# compares what it finds against `[[baseline]]` by exact set equality, in BOTH
+# directions:
+#
+#   * a finding with no baseline entry fails  -> new violations cannot land
+#   * an entry with no finding fails          -> a justification cannot outlive
+#                                                the code it justified
+#
+# The second direction is what makes the first trustworthy. An analyzer that gets
+# weaker produces *fewer* findings, which shows up as stale entries rather than as
+# an improvement. That property is why the baseline exists instead of a lint.
+#
+# The rules are Gerard J. Holzmann's (NASA/JPL, IEEE Computer, June 2006). The
+# Rust mapping below is this repository's own work and is not endorsed by JPL or
+# by Holzmann. Nothing here should be read as a claim about their position on
+# Rust, which they have not taken.
+
+[meta]
+standard = "The Power of Ten: Rules for Developing Safety Critical Code"
+source = "Gerard J. Holzmann, NASA/JPL, IEEE Computer, June 2006, pp. 93-95"
+note = """
+The Rust mapping is ours. Three rules are adapted rather than transcribed, and the
+adaptation is recorded per rule below rather than left implicit:
+
+  * Rule 4 counts *statements*, not physical lines. `CacheManager::set` is about
+    230 physical lines and roughly 98 code lines; the difference is comments
+    documenting two race windows. A line count would demand a refactor the code
+    does not need and would disagree with `clippy::too_many_lines`, which is live
+    in this crate and skips comments.
+
+  * Rules 5, 6 and 7 are about *interfaces*, not about code. This crate's central
+    abstraction -- a consumer naming neither a rung nor a backend -- means the
+    relevant evidence is a design invariant, not a syntax tree. Each rule below
+    therefore has a clause the checker cannot decide, which is why they are
+    `mixed` or `review` and name a `review_artifact`.
+
+  * Rules 3 and 9 are unsatisfiable by construction. They are `reported`, not
+    `gated`. See their `disposition` below.
+
+The reported/gated split is the open question in this file, and the numbers are here
+so it can be answered with data rather than with a preference. Rule 3 has 1033 sites
+and rule 9 has 89. Neither is baselined: 1122 justifications repeating one sentence
+would make the count the only thing anyone ever read, which is the failure mode a
+baseline is supposed to prevent.
+
+`.kilo/plans/1789334873419-tetanus-rule3-plan.md` argues rule 3 should instead be
+*satisfied*, by breaking the public API to introduce a `MemoryPool<V>` slab allocator
+and `KeyRef<'_>` keys so no `set`, `get` or `invalidate` allocates after init. That
+is a real option and it is not this gate's to settle. Until it is settled, the honest
+report is the number: rule 3 is not satisfied by this crate, in 1033 places, and rule
+9 is not satisfied in 89.
+"""
+
+scan_roots = ["src", "xtask/src", "testkit/src", "tests", "benches"]
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = 1
+title = "no recursion: a called function must not call itself, directly or indirectly"
+check = "mechanical"
+disposition = "gated"
+
+[[rule]]
+id = 2
+title = "no unbounded loop: every loop must have an exit reached on every iteration"
+check = "mechanical"
+disposition = "gated"
+
+[[rule]]
+id = 3
+title = "no dynamic memory allocation after initialisation"
+check = "review"
+disposition = "reported"
+review_artifact = "AGENTS.md, TETANUS section; and .kilo/plans/1789334873419-tetanus-rule3-plan.md for the case that it should be satisfied instead"
+
+[[rule]]
+id = 4
+title = "at most 60 statements per function, comments excluded"
+check = "mechanical"
+disposition = "gated"
+
+[[rule]]
+id = 5
+title = "no mixed validation: error and data must not share a validation path"
+check = "mixed"
+disposition = "gated"
+review_artifact = "AGENTS.md, TETANUS section: the managed interface is the evidence, and no syntax tree can show it"
+
+[[rule]]
+id = 6
+title = "restrict the use of static and global variables"
+check = "review"
+disposition = "gated"
+review_artifact = "AGENTS.md, TETANUS section: the crate scopes state to a shard lock held across no await, which is a scoping claim a tree cannot verify"
+
+[[rule]]
+id = 7
+title = "no check-then-act: a check must not be separated from the act it guards"
+check = "mixed"
+disposition = "gated"
+review_artifact = "bugs.toml B19 and B22: the two races this clause is about are named, and their reproductions are the evidence a tree cannot supply"
+# Required by `xtask run tetanus` and by tests/contract/tetanus.rs for any gated rule
+# with no baseline entry. A gated rule that finds zero sites without saying why reads
+# as a check that ran, rather than as a check with nothing to say.
+#
+# What this honestly records is a LIMITATION, not a clean bill of health.
+finds_nothing_because = """
+What is detected is narrower than the title. Rule 7 is titled `no check-then-act`,
+which is a time-of-check-to-time-of-use rule: a check whose result is consumed by a
+later statement acting on the same object. The implemented predicate cannot detect
+that. Its entire input is the last statement of two branch blocks plus the syntactic
+form of the `else`; it never reads the condition, never reads a `let` binding, and
+never compares identifiers appearing in two places. Detecting TOCTOU needs
+flow-sensitive reasoning about which operand the check read and which the later act
+used, and this predicate has no notion of that.
+
+What it detects instead is an `if` with an explicit `else`, where one branch's final
+statement is `return`, `break` or `panic!` and the other branch's final statement is a
+trailing expression with no semicolon. That is an early-return idiom, not a race.
+
+The previous version of this field gave the zero a different cause. It said the crate
+uses `?` for early exits and `let ... else { return }` rather than divergent
+conditionals, so the shape does not occur here. Both claims are true and neither is the
+reason. `?` parses as `syn::Expr::Try` and `let-else` as a `Stmt::Local`, so syn never
+routes either to `visit_expr_if` at all -- the two idioms named as the explanation are
+structurally invisible to this predicate whether or not this crate uses them. The zero
+is a property of the analyzer, not a property of the house style.
+
+Mutation testing confirms it from the other side. `let n = v.len(); if n > 0
+{ v[n-1] } else { 0 }` is a real time-of-check-to-time-of-use violation of one buffer:
+the length is read, then the index derived from that length is used, and nothing stops
+the buffer shrinking in between. It produces no finding.
+`rule_7_does_not_claim_to_detect_toctou` in xtask/src/tetanus.rs pins that shape as a
+known miss, so if the predicate ever grows flow sensitivity this field has to be
+rewritten rather than left describing a limitation that no longer applies.
+
+The clause still earns its place as a ratchet in the form it actually has: it would
+report `if c { return 1 } else { v[0] }` if either side grew an `else`, and it keeps
+the early-return-plus-fallthrough shape from spreading. It does not discharge the rule
+as titled. The two known real races in this crate are B19 and B22, each with a
+reproduction, and those reproductions are the evidence a source tree cannot supply.
+"""
+
+# The title says TOCTOU and the predicate is not TOCTOU. Both spellings are declared
+# so that neither is a surprise for a reader comparing `title` against the predicate
+# in xtask/src/tetanus.rs: these two fields are where they find the difference, rather
+# than a claim that the two agree.
+as_titled = """
+No check-then-act. A check whose result is consumed by a later statement acting on the
+same object, with nothing preventing the object from changing in between.
+"""
+as_implemented = """
+One `if` with an explicit `else`, where one branch's final statement diverges (`return`,
+`break`, `panic!`) and the other branch's final statement is a trailing expression
+without a semicolon. A conditional with no `else` is out of scope, and so is an
+`else if` chain, which is one branch group rather than a branch.
+"""
+
+[[rule]]
+id = 8
+title = "no conditional compilation: all code must be compilable as written"
+check = "mechanical"
+disposition = "gated"
+
+[[rule]]
+id = 9
+title = "no dynamic dispatch and no bare function pointers"
+check = "review"
+disposition = "reported"
+review_artifact = "AGENTS.md, TETANUS section: Arc<dyn CacheTier> is the tier abstraction and Box<dyn Future> is what #[async_trait] emits"
+
+[[rule]]
+id = 10
+title = "warnings are errors, and every suppression must say what it is suppressing"
+check = "mechanical"
+disposition = "gated"
+
+[[baseline]]
+rule = 8
+location = "src/capability.rs:369"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/continuity.rs:293"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 6
+location = "src/control/cachelito.rs:183"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
+
+[[baseline]]
+rule = 8
+location = "src/entry.rs:179"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/fault.rs:432"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "src/integrity.rs:40"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "src/integrity.rs:274"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/key.rs:155"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "src/telemetry.rs:81"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 5
+location = "src/tier/backends/l5_origin.rs:96"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 2
+location = "src/tier/backends/l5_oxigraph.rs:54"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 10
+location = "src/tier/fixed_tier_stub.rs:80"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/tier/l3.rs:36"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/tier/l4.rs:36"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/tier/l5.rs:36"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/tier/sharded_stub.rs:62"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 6
+location = "src/tier/sharded_stub.rs:212"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
+
+[[baseline]]
+rule = 10
+location = "src/tier/test.rs:21"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/lib.rs:362"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 5
+location = "testkit/src/lib.rs:657"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "testkit/src/lib.rs:677"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "testkit/src/lib.rs:713"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "testkit/src/lib.rs:724"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 2
+location = "tests/await_safety.rs:268"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "tests/backends.rs:24"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:38"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:50"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:113"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:128"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:172"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:188"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "tests/capability.rs:225"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "tests/capability.rs:243"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "tests/concurrency.rs:16"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/concurrency.rs:43"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/concurrency.rs:72"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/concurrency.rs:92"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/concurrency.rs:372"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:42"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:44"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:46"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:48"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:50"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:52"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/main.rs:54"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:356"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:550"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:566"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/durability/main.rs:20"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/fault_injection/main.rs:58"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/integration.rs:69"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/l6_authority.rs:135"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/loom/main.rs:163"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/loom/main.rs:298"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/oxigraph_backend.rs:68"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:45"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:89"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:172"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:231"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:286"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:333"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/performance/main.rs:371"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/property/main.rs:546"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/property/main.rs:594"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/property/main.rs:617"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/property/main.rs:673"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/security/main.rs:130"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/security/main.rs:182"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/security/main.rs:245"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/security/main.rs:291"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/security/main.rs:439"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/sharding.rs:26"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/sharding.rs:60"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/sharding.rs:90"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:39"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:101"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/stampede.rs:37"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "tests/capability.rs:203"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/main.rs:113"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/main.rs:218"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/main.rs:290"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/main.rs:314"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 10
+location = "tests/contract/tetanus.rs:39"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:626"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:198"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:226"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:309"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 5
+location = "xtask/src/gates.rs:515"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:618"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:823"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "xtask/src/gates.rs:953"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+
+[[baseline]]
+rule = 6
+location = "xtask/src/gates.rs:1022"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
+
+[[baseline]]
+rule = 10
+location = "benches/cache_operations.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 2
+location = "src/capability.rs:396"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/continuity.rs:298"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/continuity.rs:357"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/fault.rs:463"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/integrity.rs:312"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/integrity.rs:367"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/integrity.rs:392"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/integrity.rs:408"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 10
+location = "src/lib.rs:9"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/lib.rs:27"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "testkit/src/lib.rs:16"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "testkit/src/lib.rs:17"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/await_safety.rs:12"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/backends.rs:5"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/common/mod.rs:13"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/common/mod.rs:14"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/common/mod.rs:15"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/concurrency.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/hierarchy.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/integration.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/l6_authority.rs:9"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/policy.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/sharding.rs:8"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "tests/stampede.rs:1"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:1088"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:85"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:103"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:129"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:143"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:159"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/tetanus.rs:369"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 1
+location = "xtask/src/tetanus.rs:183"
+reason = "Direct recursion, retained deliberately: this is a test helper that walks a structure and a checker that visits a syntax tree, and both are finite by construction -- the walk terminates when the tree does, and the tree is a parsed file. An explicit depth counter would make the termination argument local instead of global, and is the right change if either helper is ever pointed at a cyclic structure."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/tetanus.rs:183"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/tetanus.rs:1003"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/tetanus.rs:1036"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 4
+location = "xtask/src/tetanus.rs:1036"
+reason = "Over the 60-statement limit. The function is one state machine whose states are only separable by splitting it into functions that each need the whole context. Comments account for roughly 60% of its physical lines and are excluded from the count, which is why a 230-line function reads as roughly 98 statements."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/tetanus.rs:1321"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/tetanus.rs:1340"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 4
+location = "xtask/src/tetanus.rs:1340"
+reason = "Over the 60-statement limit. The function is one state machine whose states are only separable by splitting it into functions that each need the whole context. Comments account for roughly 60% of its physical lines and are excluded from the count, which is why a 230-line function reads as roughly 98 statements."
+
+[[baseline]]
+rule = 8
+location = "xtask/src/tetanus.rs:1506"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 6
+location = "xtask/src/tetanus.rs:1511"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
+
+[[baseline]]
+rule = 5
+location = "src/control/cachelito.rs:604"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 10
+location = "src/control/cachelito.rs:854"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/control/cachelito.rs:1160"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 10
+location = "src/control/cachelito.rs:1337"
+reason = "Suppresses `unknown`. Rule 10 is gated per site rather than per crate because a suppression is a claim that this diagnostic is wrong *here*; the gate makes that claim reviewable by putting it in a file rather than in an attribute nobody reads."
+
+[[baseline]]
+rule = 8
+location = "src/control/cachelito.rs:1423"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "src/control/cachelito.rs:1596"
+reason = "The loop in this test iterates a two-element array literal written in the test itself -- one cache-rung entry and one authority entry, both committed with a 1 ms TTL -- so it runs exactly twice. The entries reaching the end of their lifetime is the behaviour under test: the expiry sweep that follows must demote the expired cache-rung entry and spare the authority one, which is the contract's `autonomy.sweeps.expired_sweep_spares_the_authority_rung`."
+
+[[baseline]]
+rule = 7
+location = "src/governor/bootstrap.rs:167"
+reason = "The conditional the predicate detects is the scheme dispatch in `normalize_url`: a `redis://` or `rediss://` URL yields its tuple, and the final branch diverges with a payload-free `ConfigurationError`. As titled, the rule is about a check separated from the act it guards; there is no such separation here -- `raw` is an immutable `&str` parameter, the `starts_with` check and the clone that consumes it are the same branch's evaluation, and nothing can change the string in between. The divergent branch is the crate's fail-closed rule for configuration: a present-but-unrecognised scheme refuses rather than falling through to a lower-preference variable, which `detect_redis_endpoint` documents as the point of the preference order."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:272"
+reason = "`#[cfg(feature = \"redis\")]` on the real `bind_l3`. The redis client is an optional dependency (`redis = [\"dep:redis\"]`, and `default = []`), so the variant that connects cannot exist in a build without it. The gate is on the dependency, not on behaviour: the `#[cfg(not(feature = \"redis\"))]` twin below returns the same `L3Binding` outcomes, so every caller sees exactly one `bind_l3` in every build. Every gate in this repo runs with `--all-features`, so this variant is compiled and verified in CI even though a downstream consumer may not compile it."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:321"
+reason = "`#[cfg(not(feature = \"redis\"))]` on the fallback `bind_l3`: the complement of the gated variant above, present so ladder assembly compiles and reports honestly -- a configured URL, no backend compiled in, L3 on its stub, and no rebinder, because there is nothing to rebind to. Without it, the feature's absence would leak into every caller as a caller-side cfg. Exactly one of the two variants exists in any build."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:347"
+reason = "`#[cfg(feature = \"redis\")]` on `redis_rebinder`. The rebinder it builds closes over a reconnect through `L3RedisBackend`, a type that does not exist without the optional redis dependency. Where the feature is absent there is nothing to rebind to, and that absence is reported as data -- the degraded binding carries no rebinder -- rather than as a stub rebinder that would pretend a reconnect path exists."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:363"
+reason = "`#[cfg(test)]` on bootstrap's test module: the unit tests for endpoint detection, URL normalisation and ladder assembly, compiled only under `cargo test`. The module also holds the `MapEnv` fixture those tests share, which has no place in the library build."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:457"
+reason = "`#[cfg(feature = \"redis\")]` on the test `an_unreachable_server_degrades_loudly_and_rebindably`. Half of what it asserts -- that a degraded ladder carries a rebinder -- is only true when the backend is compiled in; without the feature, the same degradation deliberately carries none. Gating the test keeps the assertion true in every build that runs it, instead of weakening it into a conditional claim."
+
+[[baseline]]
+rule = 8
+location = "src/governor/bootstrap.rs:495"
+reason = "`#[cfg(feature = \"redis\")]` on the test `the_rebinder_refuses_every_rung_that_is_not_its_own`. The test unwraps `ladder.rebinder`, which is only `Some` in a build with the redis backend compiled in; in a no-redis build there is no rebinder whose rung discipline could be tested. The gate keeps the test present exactly where the object it examines exists."
+
+[[baseline]]
+rule = 8
+location = "src/governor/census.rs:122"
+reason = "`#[cfg(test)]` on the census test module: the tests for key framing, the oversized-key refusal and registration order over `KeyCensus`, compiled only under `cargo test`."
+
+[[baseline]]
+rule = 2
+location = "src/governor/census.rs:175"
+reason = "The loop in this test is `for i in 0..5`: a literal range registering exactly five keys so their registration order can be asserted against the census entries. The bound is the range written in the test; nothing outside the test supplies it."
+
+[[baseline]]
+rule = 2
+location = "src/governor/mod.rs:531"
+reason = "The loop the checker reaches in `plan_tick` is the promote leg's `for view in hot`. `hot` is collected from the tick's census snapshot, so the walk cannot exceed the registered census; the harder bound is inside the loop -- `budget` starts at `settings.max_moves_per_tick` (8 by default), is checked before every push and decremented after it, so the loop performs at most that many promotions plus one final check. Per-tick movement is finite by the contract's `autonomy.movement.move_budget_is_enforced`, not by the size of the cache."
+
+[[baseline]]
+rule = 8
+location = "src/governor/mod.rs:629"
+reason = "`#[cfg(test)]` on the governor test module: the planner tests, including the authority-rung exclusion and the move-budget saturation proof, compiled only under `cargo test`. Several `[autonomy]` clauses in the contract get their evidence from this module, so it is load-bearing in the test build and absent from the library build, as a test module should be."
+
+[[baseline]]
+rule = 2
+location = "src/governor/mod.rs:633"
+reason = "The loop in this test helper walks `TierId::ALL`, the fixed seven-rung array, copying at most one supplied state per rung into the observation. Seven iterations, set by the size of the ladder the contract fixes, not by anything the caller passes in."
+
+[[baseline]]
+rule = 2
+location = "src/governor/mod.rs:650"
+reason = "The loop in this test walks `plan.rebind`, which `plan_tick` built with `.take(settings.max_rebinds_per_tick)` -- two by default -- so the assertion that no rebound rung is the authority rung runs over at most that many entries. The bound is the planner's own rebind budget, which is part of what the test is exercising."
+
+[[baseline]]
+rule = 2
+location = "src/governor/mod.rs:757"
+reason = "The loop in this test is `for i in 0..10_u64`: a literal range seeding exactly ten hot census entries, two more than the default move budget of eight, so the saturation the test asserts (`promote` and `demote` together stay within `max_moves_per_tick`) is set up by a count written in the test."
+
+[[baseline]]
+rule = 2
+location = "src/governor/task.rs:64"
+reason = "This is the governor's spawned service loop, and the absence of an internal exit is the design rather than a defect: `loop { sleep(interval); tick() }` runs the recovery and expiry sweeps that clear cached state as entries reach the end of their lifetime, for as long as the governor is deployed -- the same lifecycle discipline as a build cache evicting its oldest entries as newer ones arrive. Termination is external and owned: the returned `GovernorHandle` holds the abort handle, and aborting unwinds through the manager's guards (`autonomy.fully_autonomous_task_is_cancel_safe`). Each iteration is bounded work -- one sleep of the configured interval, clamped to at least 1 ms, and one tick whose planning is budget-capped -- and `spawn` refuses any mode but `FullyAutonomous`, so the loop cannot exist where no one owns its schedule."
+
+[[baseline]]
+rule = 8
+location = "src/lib.rs:192"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/lib.rs:212"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/lib.rs:238"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/lib.rs:240"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/lib.rs:242"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 5
+location = "src/manager.rs:667"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "src/manager.rs:806"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "src/manager.rs:1114"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 8
+location = "src/telemetry.rs:428"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "src/telemetry.rs:462"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "src/telemetry.rs:506"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 5
+location = "src/tier/backends/l3_redis.rs:155"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 5
+location = "src/tier/backends/l3_redis.rs:198"
+reason = "This `match` is the L3 backend's single translation of the redis client's result into the tier contract, and every arm returns the function's one `Result`: a hit decodes through the `ByteValue` round-trip, a miss is `Ok(None)`, and a transport error records the health failure and becomes `CacheError::TierUnavailable`. The arms do not mix validation paths -- the value in the hit arm is not validated here at all; decoding is the byte contract, and its error propagates as itself rather than being folded into the transport arm. Hit, miss and error are the three states the `CacheTier::get` signature requires this one function to distinguish, so they are distinguished in one place, with the health bookkeeping (`succeed_in` / `fail_in`) attached to the arm that observed the outcome."
+
+[[baseline]]
+rule = 5
+location = "src/tier/backends/l4_sled.rs:174"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 2
+location = "src/tier/backends/l5_oxigraph.rs:63"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 5
+location = "src/tier/backends/l5_oxigraph.rs:176"
+reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clause is the shape; the clause the gate cannot decide is whether this mix is intentional, and that is answered by the continuity contract rather than by the tree."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:33"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:44"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:46"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:50"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:52"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:56"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "src/tier/backends/mod.rs:58"
+reason = "`#[cfg(feature = \"oxigraph\")]` on the `l5_oxigraph` module declaration, with its re-export gated the same way below. Oxigraph is a heavyweight optional dependency (`oxigraph = [\"dep:oxigraph\"]`) providing the RDF-backed L5 store; a consumer who does not use it must not compile it. The always-compiled L5 in this same module is the origin backend, so the rung exists in every build and the feature only chooses whether this second implementation joins it. The gate matrix runs `--all-features`, so the module is compiled and verified in CI."
+
+[[baseline]]
+rule = 8
+location = "src/tier/hot_rung.rs:172"
+reason = "`#[cfg(test)]` on the hot-rung test module: the swap, capability-honesty and concurrent-read tests for `HotRungTier`, compiled only under `cargo test`."
+
+[[baseline]]
+rule = 2
+location = "src/tier/hot_rung.rs:259"
+reason = "The first loop in this test is `for _ in 0..readers` with `readers = 8`, spawning eight reader tasks; each task's inner loop is `for _ in 0..50` read/swap rounds. Both bounds are literals in the test, and the closing assertion pins the completed total at exactly 8 * 50, so a loop that ran long would fail the count rather than pass silently."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1016"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1080"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1162"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1201"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1217"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "testkit/src/coverage.rs:1227"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "testkit/src/coverage.rs:1232"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/autonomy.rs:61"
+reason = "The loop in this helper is `for _ in 0..reads`: it records exactly the number of telemetry records the calling test asked for -- the heat level that test is setting up -- into a `RingTelemetry` of fixed capacity 4096, which overwrites its oldest records rather than growing. Every call site passes a small literal count."
+
+[[baseline]]
+rule = 2
+location = "tests/autonomy.rs:71"
+reason = "The first loop in this helper iterates the caller's `hot` slice to seed those keys on L1; the two loops after it iterate the `registered` slice and the `hot` slice again to build the census and feed the heat ring. All three walks are bounded by the slice lengths the calling test supplies, which are literals of a handful of keys."
+
+[[baseline]]
+rule = 2
+location = "tests/autonomy.rs:127"
+reason = "The loop in this test iterates a two-element array literal, `[GovernorMode::Manual, GovernorMode::SemiAutonomous]` -- exactly the two modes that must refuse to spawn a loop -- so it runs twice, once per mode the assertion names."
+
+[[baseline]]
+rule = 2
+location = "tests/autonomy.rs:277"
+reason = "The loop in this test is `for i in 0..4`: four post-abort writes, each under its own key, proving the aborted governor loop left every key claimable through the manager. The bound is the literal range written in the test."
+
+[[baseline]]
+rule = 2
+location = "tests/autonomy.rs:385"
+reason = "The loop in this test iterates a two-element array literal, `[\"intent-a\", \"intent-b\"]`, crafting exactly two abandoned write intents for the recovery sweep; the expired entry is seeded separately. Two iterations, and the counts the test then asserts across two ticks (2 recovered and 1 demoted, then 0 and 0 -- the contract's `autonomy.sweeps.sweeps_are_idempotent`) are the counts this loop sets up."
+
+[[baseline]]
+rule = 2
+location = "tests/await_safety.rs:334"
+reason = "The first loop in this test walks `std::fs::read_dir` over the crate's own `src/` directory; the nested loops walk each file's lines against the six forbidden tokens. The scan's domain is the checked-in source tree -- finite, and seeing all of it is the test's purpose: a scan that stopped early would be a claim about files it never read. It terminates when the directory walk ends."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:424"
+reason = "`#[cfg(feature = \"redis\")]` on the `std::io` import in this test file. The import serves only the stub RESP server, every part of which is gated with it; without the gate, a no-redis test build would carry an unused import and fail this crate's own warnings-are-errors rule. The import and its only consumers are gated together."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:431"
+reason = "`#[cfg(feature = \"redis\")]` on the `RedisStub` struct: the stub server's state exists only to stand behind the redis offload tests. Without the feature there is no backend for it to imitate, and the struct would be dead code in the test build."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:437"
+reason = "`#[cfg(feature = \"redis\")]` on the `redis_stub` constructor, gated with the stub it builds and the tests that use it: it binds a loopback listener and speaks RESP to the real backend, so it has no purpose in a build where that backend is not compiled."
+
+[[baseline]]
+rule = 2
+location = "tests/await_safety.rs:438"
+reason = "The first loop in this helper is the stub server's accept loop, `for stream in listener.incoming()`, on a thread spawned for the stub's lifetime. A test double for a server has an accept loop by definition; the work per connection is bounded by the inner loop, which runs only while `redis_stub_read_command` keeps returning commands and exits when the client disconnects (a clean disconnect returns `Ok(None)`) or a reply write fails. The thread is detached and dies with the test process."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:470"
+reason = "`#[cfg(feature = \"redis\")]` on `redis_stub_read_command`, the stub's RESP parser. It is called only from the stub's connection loop, which is gated with it; leaving it ungated would leave a dead function in no-redis test builds."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:504"
+reason = "`#[cfg(feature = \"redis\")]` on `redis_stub_execute`, the stub's command executor, including the fixed GET delay the offload tests measure against. Gated with the rest of the stub: its only caller is the stub's connection loop."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:571"
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_commands_do_not_run_on_runtime_workers`. The test constructs `thesix::L3RedisBackend`, a type that exists only with the feature, and proves the `concurrency.blocking_runtime_thread` clause against it. Without the feature there is no blocking client to offload, so the clause has no object; the gate keeps the proof attached to the configuration it proves something about, and the all-features gate matrix runs it."
+
+[[baseline]]
+rule = 2
+location = "tests/await_safety.rs:573"
+reason = "The loop in this test is the ticker: `while !done.load(..)` with a 5 ms sleep per step. Its exit is set by the future it is joined with -- the get future stores `done` unconditionally after its backend call returns, and the stub delays that call by a fixed 400 ms -- and `tokio::join!` drives both futures on the same current-thread runtime, so the ticker outlives the get by at most one sleep. The test asserts the elapsed time separately, so the bound is measured, not assumed."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:627"
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_timeout_stops_the_wait_not_the_work`. Its subject is the redis backend's timeout semantics -- the command continuing on the blocking pool after the wait ends, and the tier staying consistent afterwards -- which is a property of a type that only exists with the feature compiled in."
+
+[[baseline]]
+rule = 8
+location = "tests/await_safety.rs:668"
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_blocking_concurrency_is_bounded_by_the_configured_limit`. It connects through `connect_with_blocking_limit` on `L3RedisBackend` and reads that backend's in-flight counters as the witness; both the constructor and the witness exist only under the feature."
+
+[[baseline]]
+rule = 2
+location = "tests/await_safety.rs:670"
+reason = "The first loop in this test is `for _ in 0..6`, spawning six concurrent callers against a backend configured with a blocking limit of 2; the second loop awaits the six join handles. Both bounds are the literal six written in the test, and six callers against a limit of two is the contention the peak-occupancy assertion measures."
+
+[[baseline]]
+rule = 2
+location = "tests/capability.rs:461"
+reason = "The loops in this test each iterate `[&stock, &substitute]`, the two-element array of the two managers under comparison -- once for set/get/exists agreement, once for the miss agreement, once for removal. Two iterations per loop, set by the comparison the test exists to make."
+
+[[baseline]]
+rule = 1
+location = "tests/contract/invariant.rs:88"
+reason = "Direct recursion, retained deliberately: this is a test helper that walks a structure and a checker that visits a syntax tree, and both are finite by construction -- the walk terminates when the tree does, and the tree is a parsed file. An explicit depth counter would make the termination argument local instead of global, and is the right change if either helper is ever pointed at a cyclic structure."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/invariant.rs:88"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/invariant.rs:104"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 1
+location = "tests/contract/invariant.rs:321"
+reason = "Direct recursion, retained deliberately: this is a test helper that walks a structure and a checker that visits a syntax tree, and both are finite by construction -- the walk terminates when the tree does, and the tree is a parsed file. An explicit depth counter would make the termination argument local instead of global, and is the right change if either helper is ever pointed at a cyclic structure."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/invariant.rs:321"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:680"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:703"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:717"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:823"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:880"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:913"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/main.rs:975"
+reason = "The loop in this test iterates the `[verification.adversarial]` table parsed out of `theSix.toml` itself. Its bound is the contract's own table, and the test pins that bound immediately afterwards -- `declared.len() == 10` -- so a table that grew would fail the count rather than silently lengthen the loop."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/workflow.rs:268"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/workflow.rs:369"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/workflow.rs:396"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/contract/workflow.rs:581"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/durability/main.rs:35"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/durability/main.rs:63"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "tests/durability/main.rs:75"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "tests/durability/main.rs:129"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "tests/fault_injection/main.rs:120"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/fault_injection/main.rs:406"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/fault_injection/main.rs:452"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "tests/negative/main.rs:920"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 8
+location = "tests/negative/main.rs:936"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:46"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:64"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:308"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:350"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:614"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:653"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:712"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:761"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/recovery/main.rs:852"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:153"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:178"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:236"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:317"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "tests/soak/main.rs:425"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 8
+location = "xtask/src/gates.rs:1315"
+reason = "Conditional compilation. this code is not always compiled, so neither is its verification Gated because the clause is decidable and the cost is concrete: code that is not always compiled is code whose verification is not continuous."
+
+[[baseline]]
+rule = 6
+location = "xtask/src/gates.rs:1396"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:1448"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:1492"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 2
+location = "xtask/src/gates.rs:1549"
+reason = "A `loop` with no unconditional exit. The loop is bounded by a condition the caller supplies and a counter it advances, or by a collection the loop is walking; the gate cannot see which, because deciding it requires a type and a value rather than a syntax tree. A per-site proof would be the honest version of this entry."
+
+[[baseline]]
+rule = 6
+location = "xtask/src/gates.rs:1588"
+reason = "`static immutable ` is static state. Rule 6's mechanical clause is the declaration itself; the clause it cannot decide is whether the scope is acceptable, which for this crate means whether the static is an immutable table or a mutable cell shared across tests. The gate checks the first and names the second rather than conflating them."
