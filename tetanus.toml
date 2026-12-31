@@ -881,82 +881,82 @@ reason = "Conditional compilation. this code is not always compiled, so neither 
 [[baseline]]
 rule = 2
 location = "src/control/cachelito.rs:1596"
-reason = "TODO: justify this site."
+reason = "The loop in this test iterates a two-element array literal written in the test itself -- one cache-rung entry and one authority entry, both committed with a 1 ms TTL -- so it runs exactly twice. The entries reaching the end of their lifetime is the behaviour under test: the expiry sweep that follows must demote the expired cache-rung entry and spare the authority one, which is the contract's `autonomy.sweeps.expired_sweep_spares_the_authority_rung`."
 
 [[baseline]]
 rule = 7
 location = "src/governor/bootstrap.rs:167"
-reason = "TODO: justify this site."
+reason = "The conditional the predicate detects is the scheme dispatch in `normalize_url`: a `redis://` or `rediss://` URL yields its tuple, and the final branch diverges with a payload-free `ConfigurationError`. As titled, the rule is about a check separated from the act it guards; there is no such separation here -- `raw` is an immutable `&str` parameter, the `starts_with` check and the clone that consumes it are the same branch's evaluation, and nothing can change the string in between. The divergent branch is the crate's fail-closed rule for configuration: a present-but-unrecognised scheme refuses rather than falling through to a lower-preference variable, which `detect_redis_endpoint` documents as the point of the preference order."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:272"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the real `bind_l3`. The redis client is an optional dependency (`redis = [\"dep:redis\"]`, and `default = []`), so the variant that connects cannot exist in a build without it. The gate is on the dependency, not on behaviour: the `#[cfg(not(feature = \"redis\"))]` twin below returns the same `L3Binding` outcomes, so every caller sees exactly one `bind_l3` in every build. Every gate in this repo runs with `--all-features`, so this variant is compiled and verified in CI even though a downstream consumer may not compile it."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:321"
-reason = "TODO: justify this site."
+reason = "`#[cfg(not(feature = \"redis\"))]` on the fallback `bind_l3`: the complement of the gated variant above, present so ladder assembly compiles and reports honestly -- a configured URL, no backend compiled in, L3 on its stub, and no rebinder, because there is nothing to rebind to. Without it, the feature's absence would leak into every caller as a caller-side cfg. Exactly one of the two variants exists in any build."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:347"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on `redis_rebinder`. The rebinder it builds closes over a reconnect through `L3RedisBackend`, a type that does not exist without the optional redis dependency. Where the feature is absent there is nothing to rebind to, and that absence is reported as data -- the degraded binding carries no rebinder -- rather than as a stub rebinder that would pretend a reconnect path exists."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:363"
-reason = "TODO: justify this site."
+reason = "`#[cfg(test)]` on bootstrap's test module: the unit tests for endpoint detection, URL normalisation and ladder assembly, compiled only under `cargo test`. The module also holds the `MapEnv` fixture those tests share, which has no place in the library build."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:457"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the test `an_unreachable_server_degrades_loudly_and_rebindably`. Half of what it asserts -- that a degraded ladder carries a rebinder -- is only true when the backend is compiled in; without the feature, the same degradation deliberately carries none. Gating the test keeps the assertion true in every build that runs it, instead of weakening it into a conditional claim."
 
 [[baseline]]
 rule = 8
 location = "src/governor/bootstrap.rs:495"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the test `the_rebinder_refuses_every_rung_that_is_not_its_own`. The test unwraps `ladder.rebinder`, which is only `Some` in a build with the redis backend compiled in; in a no-redis build there is no rebinder whose rung discipline could be tested. The gate keeps the test present exactly where the object it examines exists."
 
 [[baseline]]
 rule = 8
 location = "src/governor/census.rs:122"
-reason = "TODO: justify this site."
+reason = "`#[cfg(test)]` on the census test module: the tests for key framing, the oversized-key refusal and registration order over `KeyCensus`, compiled only under `cargo test`."
 
 [[baseline]]
 rule = 2
 location = "src/governor/census.rs:175"
-reason = "TODO: justify this site."
+reason = "The loop in this test is `for i in 0..5`: a literal range registering exactly five keys so their registration order can be asserted against the census entries. The bound is the range written in the test; nothing outside the test supplies it."
 
 [[baseline]]
 rule = 2
 location = "src/governor/mod.rs:531"
-reason = "TODO: justify this site."
+reason = "The loop the checker reaches in `plan_tick` is the promote leg's `for view in hot`. `hot` is collected from the tick's census snapshot, so the walk cannot exceed the registered census; the harder bound is inside the loop -- `budget` starts at `settings.max_moves_per_tick` (8 by default), is checked before every push and decremented after it, so the loop performs at most that many promotions plus one final check. Per-tick movement is finite by the contract's `autonomy.movement.move_budget_is_enforced`, not by the size of the cache."
 
 [[baseline]]
 rule = 8
 location = "src/governor/mod.rs:629"
-reason = "TODO: justify this site."
+reason = "`#[cfg(test)]` on the governor test module: the planner tests, including the authority-rung exclusion and the move-budget saturation proof, compiled only under `cargo test`. Several `[autonomy]` clauses in the contract get their evidence from this module, so it is load-bearing in the test build and absent from the library build, as a test module should be."
 
 [[baseline]]
 rule = 2
 location = "src/governor/mod.rs:633"
-reason = "TODO: justify this site."
+reason = "The loop in this test helper walks `TierId::ALL`, the fixed seven-rung array, copying at most one supplied state per rung into the observation. Seven iterations, set by the size of the ladder the contract fixes, not by anything the caller passes in."
 
 [[baseline]]
 rule = 2
 location = "src/governor/mod.rs:650"
-reason = "TODO: justify this site."
+reason = "The loop in this test walks `plan.rebind`, which `plan_tick` built with `.take(settings.max_rebinds_per_tick)` -- two by default -- so the assertion that no rebound rung is the authority rung runs over at most that many entries. The bound is the planner's own rebind budget, which is part of what the test is exercising."
 
 [[baseline]]
 rule = 2
 location = "src/governor/mod.rs:757"
-reason = "TODO: justify this site."
+reason = "The loop in this test is `for i in 0..10_u64`: a literal range seeding exactly ten hot census entries, two more than the default move budget of eight, so the saturation the test asserts (`promote` and `demote` together stay within `max_moves_per_tick`) is set up by a count written in the test."
 
 [[baseline]]
 rule = 2
 location = "src/governor/task.rs:64"
-reason = "TODO: justify this site."
+reason = "This is the governor's spawned service loop, and the absence of an internal exit is the design rather than a defect: `loop { sleep(interval); tick() }` runs the recovery and expiry sweeps that clear cached state as entries reach the end of their lifetime, for as long as the governor is deployed -- the same lifecycle discipline as a build cache evicting its oldest entries as newer ones arrive. Termination is external and owned: the returned `GovernorHandle` holds the abort handle, and aborting unwinds through the manager's guards (`autonomy.fully_autonomous_task_is_cancel_safe`). Each iteration is bounded work -- one sleep of the configured interval, clamped to at least 1 ms, and one tick whose planning is budget-capped -- and `spawn` refuses any mode but `FullyAutonomous`, so the loop cannot exist where no one owns its schedule."
 
 [[baseline]]
 rule = 8
@@ -1021,7 +1021,7 @@ reason = "A `match` mixing value arms with result arms. Rule 5's mechanical clau
 [[baseline]]
 rule = 5
 location = "src/tier/backends/l3_redis.rs:198"
-reason = "TODO: justify this site."
+reason = "This `match` is the L3 backend's single translation of the redis client's result into the tier contract, and every arm returns the function's one `Result`: a hit decodes through the `ByteValue` round-trip, a miss is `Ok(None)`, and a transport error records the health failure and becomes `CacheError::TierUnavailable`. The arms do not mix validation paths -- the value in the hit arm is not validated here at all; decoding is the byte contract, and its error propagates as itself rather than being folded into the transport arm. Hit, miss and error are the three states the `CacheTier::get` signature requires this one function to distinguish, so they are distinguished in one place, with the health bookkeeping (`succeed_in` / `fail_in`) attached to the arm that observed the outcome."
 
 [[baseline]]
 rule = 5
@@ -1071,17 +1071,17 @@ reason = "Conditional compilation. this code is not always compiled, so neither 
 [[baseline]]
 rule = 8
 location = "src/tier/backends/mod.rs:58"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"oxigraph\")]` on the `l5_oxigraph` module declaration, with its re-export gated the same way below. Oxigraph is a heavyweight optional dependency (`oxigraph = [\"dep:oxigraph\"]`) providing the RDF-backed L5 store; a consumer who does not use it must not compile it. The always-compiled L5 in this same module is the origin backend, so the rung exists in every build and the feature only chooses whether this second implementation joins it. The gate matrix runs `--all-features`, so the module is compiled and verified in CI."
 
 [[baseline]]
 rule = 8
 location = "src/tier/hot_rung.rs:172"
-reason = "TODO: justify this site."
+reason = "`#[cfg(test)]` on the hot-rung test module: the swap, capability-honesty and concurrent-read tests for `HotRungTier`, compiled only under `cargo test`."
 
 [[baseline]]
 rule = 2
 location = "src/tier/hot_rung.rs:259"
-reason = "TODO: justify this site."
+reason = "The first loop in this test is `for _ in 0..readers` with `readers = 8`, spawning eight reader tasks; each task's inner loop is `for _ in 0..50` read/swap rounds. Both bounds are literals in the test, and the closing assertion pins the completed total at exactly 8 * 50, so a loop that ran long would fail the count rather than pass silently."
 
 [[baseline]]
 rule = 2
@@ -1121,92 +1121,92 @@ reason = "A `loop` with no unconditional exit. The loop is bounded by a conditio
 [[baseline]]
 rule = 2
 location = "tests/autonomy.rs:61"
-reason = "TODO: justify this site."
+reason = "The loop in this helper is `for _ in 0..reads`: it records exactly the number of telemetry records the calling test asked for -- the heat level that test is setting up -- into a `RingTelemetry` of fixed capacity 4096, which overwrites its oldest records rather than growing. Every call site passes a small literal count."
 
 [[baseline]]
 rule = 2
 location = "tests/autonomy.rs:71"
-reason = "TODO: justify this site."
+reason = "The first loop in this helper iterates the caller's `hot` slice to seed those keys on L1; the two loops after it iterate the `registered` slice and the `hot` slice again to build the census and feed the heat ring. All three walks are bounded by the slice lengths the calling test supplies, which are literals of a handful of keys."
 
 [[baseline]]
 rule = 2
 location = "tests/autonomy.rs:127"
-reason = "TODO: justify this site."
+reason = "The loop in this test iterates a two-element array literal, `[GovernorMode::Manual, GovernorMode::SemiAutonomous]` -- exactly the two modes that must refuse to spawn a loop -- so it runs twice, once per mode the assertion names."
 
 [[baseline]]
 rule = 2
 location = "tests/autonomy.rs:277"
-reason = "TODO: justify this site."
+reason = "The loop in this test is `for i in 0..4`: four post-abort writes, each under its own key, proving the aborted governor loop left every key claimable through the manager. The bound is the literal range written in the test."
 
 [[baseline]]
 rule = 2
 location = "tests/autonomy.rs:385"
-reason = "TODO: justify this site."
+reason = "The loop in this test iterates a two-element array literal, `[\"intent-a\", \"intent-b\"]`, crafting exactly two abandoned write intents for the recovery sweep; the expired entry is seeded separately. Two iterations, and the counts the test then asserts across two ticks (2 recovered and 1 demoted, then 0 and 0 -- the contract's `autonomy.sweeps.sweeps_are_idempotent`) are the counts this loop sets up."
 
 [[baseline]]
 rule = 2
 location = "tests/await_safety.rs:334"
-reason = "TODO: justify this site."
+reason = "The first loop in this test walks `std::fs::read_dir` over the crate's own `src/` directory; the nested loops walk each file's lines against the six forbidden tokens. The scan's domain is the checked-in source tree -- finite, and seeing all of it is the test's purpose: a scan that stopped early would be a claim about files it never read. It terminates when the directory walk ends."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:424"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the `std::io` import in this test file. The import serves only the stub RESP server, every part of which is gated with it; without the gate, a no-redis test build would carry an unused import and fail this crate's own warnings-are-errors rule. The import and its only consumers are gated together."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:431"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the `RedisStub` struct: the stub server's state exists only to stand behind the redis offload tests. Without the feature there is no backend for it to imitate, and the struct would be dead code in the test build."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:437"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the `redis_stub` constructor, gated with the stub it builds and the tests that use it: it binds a loopback listener and speaks RESP to the real backend, so it has no purpose in a build where that backend is not compiled."
 
 [[baseline]]
 rule = 2
 location = "tests/await_safety.rs:438"
-reason = "TODO: justify this site."
+reason = "The first loop in this helper is the stub server's accept loop, `for stream in listener.incoming()`, on a thread spawned for the stub's lifetime. A test double for a server has an accept loop by definition; the work per connection is bounded by the inner loop, which runs only while `redis_stub_read_command` keeps returning commands and exits when the client disconnects (a clean disconnect returns `Ok(None)`) or a reply write fails. The thread is detached and dies with the test process."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:470"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on `redis_stub_read_command`, the stub's RESP parser. It is called only from the stub's connection loop, which is gated with it; leaving it ungated would leave a dead function in no-redis test builds."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:504"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on `redis_stub_execute`, the stub's command executor, including the fixed GET delay the offload tests measure against. Gated with the rest of the stub: its only caller is the stub's connection loop."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:571"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_commands_do_not_run_on_runtime_workers`. The test constructs `thesix::L3RedisBackend`, a type that exists only with the feature, and proves the `concurrency.blocking_runtime_thread` clause against it. Without the feature there is no blocking client to offload, so the clause has no object; the gate keeps the proof attached to the configuration it proves something about, and the all-features gate matrix runs it."
 
 [[baseline]]
 rule = 2
 location = "tests/await_safety.rs:573"
-reason = "TODO: justify this site."
+reason = "The loop in this test is the ticker: `while !done.load(..)` with a 5 ms sleep per step. Its exit is set by the future it is joined with -- the get future stores `done` unconditionally after its backend call returns, and the stub delays that call by a fixed 400 ms -- and `tokio::join!` drives both futures on the same current-thread runtime, so the ticker outlives the get by at most one sleep. The test asserts the elapsed time separately, so the bound is measured, not assumed."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:627"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_timeout_stops_the_wait_not_the_work`. Its subject is the redis backend's timeout semantics -- the command continuing on the blocking pool after the wait ends, and the tier staying consistent afterwards -- which is a property of a type that only exists with the feature compiled in."
 
 [[baseline]]
 rule = 8
 location = "tests/await_safety.rs:668"
-reason = "TODO: justify this site."
+reason = "`#[cfg(feature = \"redis\")]` on the test `redis_blocking_concurrency_is_bounded_by_the_configured_limit`. It connects through `connect_with_blocking_limit` on `L3RedisBackend` and reads that backend's in-flight counters as the witness; both the constructor and the witness exist only under the feature."
 
 [[baseline]]
 rule = 2
 location = "tests/await_safety.rs:670"
-reason = "TODO: justify this site."
+reason = "The first loop in this test is `for _ in 0..6`, spawning six concurrent callers against a backend configured with a blocking limit of 2; the second loop awaits the six join handles. Both bounds are the literal six written in the test, and six callers against a limit of two is the contention the peak-occupancy assertion measures."
 
 [[baseline]]
 rule = 2
 location = "tests/capability.rs:461"
-reason = "TODO: justify this site."
+reason = "The loops in this test each iterate `[&stock, &substitute]`, the two-element array of the two managers under comparison -- once for set/get/exists agreement, once for the miss agreement, once for removal. Two iterations per loop, set by the comparison the test exists to make."
 
 [[baseline]]
 rule = 1
@@ -1266,7 +1266,7 @@ reason = "A `loop` with no unconditional exit. The loop is bounded by a conditio
 [[baseline]]
 rule = 2
 location = "tests/contract/main.rs:975"
-reason = "TODO: justify this site."
+reason = "The loop in this test iterates the `[verification.adversarial]` table parsed out of `theSix.toml` itself. Its bound is the contract's own table, and the test pins that bound immediately afterwards -- `declared.len() == 10` -- so a table that grew would fail the count rather than silently lengthen the loop."
 
 [[baseline]]
 rule = 2
