@@ -15,7 +15,7 @@
 
 [spec]
 name = "theSix"
-version = "0.4.0"
+version = "0.5.0"
 kind = "hpa-data-continuity-pipeline"
 status = "architectural-revision"
 
@@ -70,8 +70,12 @@ recovery_direction_prepare_write = "abort"
 # before it commits, so a crash in that window leaves the value only at the
 # destination, and aborting would point the control plane at an empty source.
 #
-# So the sweep reports the intent as needing an external reconciler and leaves it
-# exactly as it is. `RecoveryReport` counts those separately from `failed`,
+# So the sweep reports the intent as needing an external reconciler and leaves
+# the *intent* exactly as it is -- deliberately retained, as the reconciler's
+# only record. The entry is not left as it is: its population claim is released,
+# its state moves to `Failed` and its generation advances (B15), so the key is
+# writable again while the obligation stays visible. `RecoveryReport` counts
+# those separately from `failed`,
 # because "the sweep could not do this" and "the sweep lacks the information to
 # do this" need different responses from a caller.
 #
@@ -140,6 +144,14 @@ single_tier_failure_must_cascade = false
 control_plane_blocked_by_data_plane = false
 unbounded_retry = false
 unbounded_queue_growth = false
+# A lost commit race is not evidence that the rung cannot store the value, so
+# exhausting the race budget must not be treated as rung-level failure and must not
+# descend. Descending on a loss put a losing, older value into a colder rung (B22
+# D1) and handed a control-plane error to the public API (B22 D2). The caller gets
+# `WriteContended`, which is deliberately not rung-level so it can never trigger
+# descent. This is the documented exception to "an error only when every rung
+# refuses": the rung did not refuse -- contention ended the attempt.
+write_race_exhaustion_reports_contended = true
 recovery_required = true
 
 # ---------------------------------------------------------------------------
@@ -193,6 +205,12 @@ allowed = [
 ]
 
 [continuity.recovery]
+# `idempotent` and `repeatable` hold in two senses, one per intent kind
+# (audit #19): a Write sweep is fully idempotent (a repeat finds and reports
+# nothing); a Move sweep is report-repeatable and state-idempotent (a repeat
+# re-reports the deliberately retained intent under `needs_reconciliation`
+# but releases nothing twice and advances no generation). Pinned by
+# tests/recovery: a_repeat_move_sweep_re_reports_without_changing_state.
 idempotent = true
 repeatable = true
 partial_recovery_safe = true
@@ -227,6 +245,12 @@ operation_failure_must_not_be_primary_discovery_mechanism = true
 # An unbound rung and an unavailable rung are different facts. `tier_for` must
 # not silently substitute another rung for an unbound one.
 unbound_rung_is_substituted = false
+# `CacheTier::eviction_candidate` is a default method returning `None`, so the crate
+# ships no eviction policy and every tier nominates under its own rule. Read this as
+# "safe eviction mechanics", never as "theSix implements LRU" -- a user expecting a
+# policy here would find none. The in-tree stub's rotating cursor is that tier's
+# policy, not a crate default.
+eviction_policy_is_tier_defined = true
 
 [capabilities.states]
 allowed = [
@@ -285,6 +309,70 @@ loom_scope = "control-plane-state-machine"
 loom_excludes = ["notify-waiters", "tokio-select"]
 
 # ---------------------------------------------------------------------------
+# AUTONOMY
+#
+# The governor: an autonomous maintenance loop that observes the control plane
+# and acts through the manager's public operations. Its clauses exist because
+# autonomy is the easiest place in the cache to quietly break one: a loop with
+# its own write path would skip the intents the two-phase commit exists to
+# enforce, and a loop that sourced its own keys would break the confidentiality
+# model the control plane is built around.
+#
+# The level split is the escalation order declared in `GovernorMode`: each level
+# does everything below it plus one more class of action. Nothing the governor
+# does may bypass `CacheManager`, so every guarantee these clauses name is a
+# guarantee the manager already had, exercised by a new caller.
+# ---------------------------------------------------------------------------
+
+[autonomy]
+required = true
+# Manual < SemiAutonomous < FullyAutonomous, by execution surface.
+mode_is_escalating = true
+manual_mode_executes_nothing = true
+semi_mode_executes_maintenance_only = true
+fully_autonomous_task_is_cancel_safe = true
+
+[autonomy.movement]
+required = true
+# every planned move is a `promote`/`demote` call on the manager, so intents,
+# generations, guards and telemetry are the consumer path's, not a second one.
+runs_through_the_manager = true
+# entry movement acts only on keys the application registered in the census.
+acts_only_on_registered_keys = true
+respects_last_cache_rung = true
+requires_observed_heat = true
+has_no_key_of_its_own = true
+move_budget_is_enforced = true
+cancelled_moves_are_resolved_by_the_next_tick = true
+
+[autonomy.sweeps]
+required = true
+# the expiry sweep transitions control-plane state only; the rungs keep their
+# bytes and the next read repopulates, exactly as lazy expiry does.
+expired_sweep_is_control_plane_only = true
+expired_sweep_spares_the_authority_rung = true
+sweeps_are_idempotent = true
+maintenance_legs_are_planned_unconditionally = true
+
+[autonomy.stats]
+required = true
+plane_stats_expose_no_key_or_payload = true
+
+[autonomy.bootstrap]
+required = true
+absent_url_binds_no_redis_backend = true
+invalid_url_is_a_configuration_error = true
+# valkey:// and valkeys:// are normalised to redis:// and rediss:// before the
+# client sees them: same wire protocol, different spelling.
+valkey_scheme_is_normalized = true
+degraded_binding_is_reported_loudly = true
+
+[autonomy.rebind]
+required = true
+rebind_preserves_capability_honesty = true
+rebind_refuses_a_foreign_rung = true
+
+# ---------------------------------------------------------------------------
 # NEGATIVE TESTING
 # ---------------------------------------------------------------------------
 
@@ -309,6 +397,7 @@ performance = ["performance"]
 soak = ["soak"]
 contract = ["contract"]
 backends = ["backends", "oxigraph_backend"]
+autonomy = ["autonomy"]
 
 [testing.negative]
 required = true
@@ -511,6 +600,16 @@ fields = [
 
 [verification]
 verification_required = true
+# Every leaf this contract declares must be bound to a proving test or admitted by a
+# stated waiver. Stated here because the rule was previously enforced only by
+# `tests/contract/invariant.rs` and declared nowhere -- a check living where the
+# contract cannot see it, which is the shape B8 describes. Its proof is the test that
+# enforces it, so the obligation is subject to the obligation.
+#
+# This clause only bites because `verification` and `engineering` are walked by that
+# test alongside the seven semantic sections. Without them, the 45 normative claims
+# in those two tables were unbindable by any gate.
+every_invariant_has_a_proof_or_waiver = true
 anti_vacuity_required = true
 
 # Merge readiness. The expected counts live here, not in bugs.toml, so that a
@@ -621,6 +720,7 @@ order = [
     "durability",
     "security",
     "backends",
+    "autonomy",
     "doctest",
     "deny",
     "machete",
@@ -630,6 +730,27 @@ order = [
     "fuzz",
     "merge_readiness",
 ]
+
+# ---------------------------------------------------------------------------
+# DESIGN INTENT -- NOT A PROOF-BOUND SET
+# ---------------------------------------------------------------------------
+#
+# These were three booleans under `[engineering.design]`. Widening the proof
+# obligation to `engineering` made them unprovable, and that was the honest outcome:
+# there is no mechanical form for "requirements drove the ontology", so a test would
+# assert the manifesto's own wording and pass vacuously -- the B20 failure mode with
+# extra steps. Leaving them as waived booleans would have admitted they are
+# guarantees nobody checks; leaving them as bound booleans would have demanded a
+# fake proof.
+#
+# They are statements of intent, kept where a reader will find them and explicitly
+# not counted among the clauses `tests/contract/invariant.rs` binds. Removing them
+# would lose the claim that the architecture is *meant* to have this shape.
+
+[design]
+requirements_drive_ontology = true
+ontology_drives_pipeline = true
+implementation_follows_contract = true
 
 [[verification.gate]]
 name = "fmt"
@@ -762,6 +883,13 @@ features = ["--all-features"]
 description = "Real backends behind feature gates."
 
 [[verification.gate]]
+name = "autonomy"
+kind = "test"
+targets = ["autonomy"]
+features = ["--all-features"]
+description = "Governor modes, census-bounded movement, sweep idempotence, bootstrap honesty, and cancel-safe autonomy loop."
+
+[[verification.gate]]
 name = "doctest"
 kind = "doctest"
 description = "Documentation examples must compile and run."
@@ -833,9 +961,12 @@ fake_durability = false
 unnecessary_dependencies = false
 
 [engineering.design]
-requirements_drive_ontology = true
-ontology_drives_pipeline = true
-implementation_follows_contract = true
+# A guarantee, and bound to a proving test: the manager is built from non-default
+# tiers and asserted to behave identically, so the topology is demonstrably
+# replaceable rather than incidentally so.
+#
+# The three statements that used to sit beside it are design intent rather than
+# guarantees and now live in `[design]`, deliberately outside the proof-bound set.
 tier_topology_is_replaceable = true
 
 [[verification.gate]]
@@ -897,7 +1028,7 @@ covers = ["doc"]
 [[verification.ci_job]]
 job = "test"
 check_name = "Tests (${{ matrix.layer }})"
-covers = ["unit", "negative", "fault_injection", "property", "concurrency", "capability", "recovery", "durability", "security", "backends"]
+covers = ["unit", "negative", "fault_injection", "property", "concurrency", "capability", "recovery", "durability", "security", "backends", "autonomy"]
 
 [[verification.ci_job]]
 job = "doctest"
@@ -954,29 +1085,18 @@ aggregates_into = "verify"
 # ---------------------------------------------------------------------------
 # Invariants with no proving test.
 #
-# The other 89 declared invariants are bound to a proving test by
+# Every declared invariant is currently bound to a proving test by
 # `testkit::coverage::INVARIANT_PROOFS`, and `tests/contract/invariant.rs` fails
-# if any declared invariant is missing from both that registry and this list. So
-# adding an invariant is no longer free: it needs a test or a waiver, and a
+# if any declared invariant is missing from both that registry and a waiver
+# here. So adding an invariant is not free: it needs a test or a waiver, and a
 # waiver is a visible sentence naming what is unverified and why.
 #
-# These six are the honest remainder of that audit. They are not "known failures"
-# — the behaviour may well hold. They are clauses the test suite does not
-# currently exercise, listed so the next reader inherits the gap instead of
-# re-deriving it.
+# The last waiver stood for `concurrency.blocking_runtime_thread`. It was
+# closed by the blocking-offload work (issue #18): the in-tree `BLOCKING_IO`
+# backends now run their synchronous work on Tokio's blocking pool through
+# `src/tier/backends::offload`, and
+# `tests/await_safety.rs::redis_commands_do_not_run_on_runtime_workers` proves
+# a blocking command does not occupy a runtime worker. If a clause ever
+# becomes unverifiable again, it goes here as a waiver with its reason — not
+# back into prose.
 # ---------------------------------------------------------------------------
-
-[[verification.invariant_waiver]]
-invariant = "concurrency.blocking_runtime_thread"
-reason = """
-no test asserts that a blocking backend call is offloaded rather than run on a runtime worker. The tiers are all in-process stubs, so there is no blocking call to catch.
-
-Re-examined rather than closed, because the gap is not only a missing test. There is no offload mechanism to test: `spawn_blocking` appears nowhere in `src/`, and the contract contains no clause requiring one. The obligation exists only as prose in the `CacheTier` doc comment, which puts it on backend implementors, and third-party tiers are user code this crate cannot instrument. So `blocking_runtime_thread = false` currently asserts a property of configured backends that the crate neither enforces nor can observe.
-
-What *is* proven, and is the part the crate owns, is recorded separately: `concurrency.blocking_runtime_thread` is not claimed as proven, but `blocking_calls_stay_inside_the_tier_that_made_them` demonstrates that a deliberately blocking tier does not block the control plane or other keys.
-
-Closing this honestly needs a decision, not a test:
-* narrow the clause to what the crate guarantees ("the crate introduces no blocking call on any code path"), prove it by source scan plus the control-plane responsiveness test, and leave offloading to `BLOCKING_IO` as a backend declaration; or
-* add a real offload path and a blocking in-tree backend, then prove the backend's blocking work reaches `spawn_blocking`.
-"""
-

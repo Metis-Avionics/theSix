@@ -141,6 +141,9 @@ nothing.
 `CacheManager<K, V, P>` enforces authentication, delegates tier selection to
 policy, and coordinates through `Cachelito`.
 
+* Eviction is **mechanics, not policy**. `CacheTier::eviction_candidate` defaults to
+  `None`, so the crate ships no eviction policy; each tier nominates under its own
+  rule. Declared as `capabilities.eviction_policy_is_tier_defined`.
 * `bound_tier(id) -> Option<..>` is the only rung accessor. There is no
   substitution: an unbound rung returns `None`, never another rung's tier.
 * `nearest_bound_rung(wanted)` resolves a *policy choice* to the best bound rung
@@ -156,8 +159,12 @@ policy, and coordinates through `Cachelito`.
   pre-intent state: restoring would point at a source rung the move already
   emptied, and a read would serve that emptiness as a value.
 * `set` walks down the ladder on any rung-level failure (full, unavailable,
-  timed out, corrupt) and retries a lost commit race. It returns an error only
-  when every rung below refuses.
+  timed out, corrupt) and retries a lost commit race **on the same rung**. It
+  returns an error when every rung below refuses, with one declared exception:
+  an exhausted race budget returns `WriteContended` without descending. A lost
+  race is not evidence the rung cannot store the value, so treating it as
+  rung-level failure is what put losing, older values into colder rungs (B22).
+  Declared as `cia.availability.write_race_exhaustion_reports_contended`.
 * `wait_for_population` registers with `Notified::enable()` **before** deciding
   to wait, and re-reads afterwards. `notify` is `notify_waiters`; the two halves
   pair to close the lost-wakeup window without stranding other waiters.
@@ -198,6 +205,38 @@ tenant `a` + key `bc`. An oversized frame is **rejected, not truncated**.
 `IdentityContext::tenant` used to be read by zero lines of the crate; it is now
 part of the key. **This invalidates every existing cached key** — see the 0.4.0
 release notes.
+
+### Autonomy — `src/governor/`
+
+`[autonomy]` in the contract is the section this section derives from; both
+name the same escalation.
+
+* The governor observes `Cachelito::plane_stats` (aggregate, payload-free
+  counts) and telemetry heat — `KeyIdentity` digests, never keys — and acts
+  **only through `CacheManager`'s public operations**. There is no second write
+  path: a move is a `promote`/`demote`, so two-phase intents, guards and
+  telemetry are the consumer path's.
+* It cannot discover keys. The control plane keeps only hashes and the tiers
+  keep no key material, so movement acts on the `KeyCensus` the application
+  registers. No census or no heat source is a stated `Skip` in the plan, not a
+  silent zero.
+* Three modes: `Manual` plans; `SemiAutonomous` executes recovery sweeps,
+  expiry sweeps and rebinding; `FullyAutonomous` additionally executes the
+  (budgeted) moves, optionally from a spawned task whose abort unwinds through
+  the manager's guards.
+* The expiry sweep is control-plane only and **spares the authority rung**:
+  revalidating authority data is its owning path's job, never a sweep's.
+* `HotRungTier` makes one rung's backend replaceable at runtime. It refuses a
+  tier claiming another rung and forwards `capability`/`backend` honestly, so
+  the capability surface never starts lying after a rebind.
+* `assemble_ladder` builds the six cache rungs from the environment:
+  `THESIX_REDIS_URL`/`THESIX_VALKEY_URL`, falling back to
+  `REDIS_URL`/`VALKEY_URL`, `.env` loaded via dotenvy (feature `dotenv`).
+  `valkey://` normalises to `redis://`. Absent URL = stub + report
+  `NotConfigured`; unreachable server = stub + loud
+  `RedisDegradedToMemory` + a rebindable rung; malformed URL =
+  `ConfigurationError` at build time. Nothing here silently substitutes — the
+  authority rung stays unbound by detection.
 
 ## TETANUS — the Power of Ten as a ratchet
 
@@ -267,6 +306,7 @@ about this file is asserted rather than described.
 | performance | `performance` | Percentiles, shard independence, boundedness |
 | soak | `soak` | Endurance, capacity, isolation at volume |
 | backends | `backends` `oxigraph_backend` | Real backends |
+| autonomy | `autonomy` | Governor modes, census-bounded movement, sweep idempotence, bootstrap honesty, cancel-safe loop |
 
 `xtask` is under test rather than trusted: `xtask_unit` covers tool probing, argv
 construction and the merge-readiness check, because the runner decides what passes.
