@@ -15,7 +15,7 @@
 //! # Storage scope
 //!
 //! Every store operation is synchronous, so each one runs through
-//! [`super::offload`] on Tokio's blocking pool rather than inline on a
+//! `super::offload` on Tokio's blocking pool rather than inline on a
 //! runtime worker (the backend declares `BLOCKING_IO` for exactly this
 //! reason). Cancellation semantics are those of `offload`: a timeout stops
 //! the wait, not work already running.
