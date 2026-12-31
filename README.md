@@ -96,9 +96,15 @@ abort(token)                    →  restores the interrupted state
 ```
 
 Recovery resolves an outstanding intent by kind: a **write** aborts (the value is
-reproducible), a **move** completes forward (aborting it would discard an
-already-committed value). Both directions are idempotent, and a move that cannot
-be resolved without the key is *reported* rather than silently skipped.
+reproducible), a **move** is handed to an external reconciler (completing it
+needs the key bytes the control plane does not keep, and aborting it would
+discard an already-committed value). The sweep releases the move's population
+claim, marks the entry `Failed`, advances its generation, and deliberately
+retains the intent as the reconciler's only record. A write sweep is fully
+idempotent; a move sweep is report-repeatable and state-idempotent — a repeat
+re-reports the retained intent as needing reconciliation but changes no state.
+A move that cannot be resolved without the key is *reported* rather than
+silently skipped.
 
 ## Verification
 
