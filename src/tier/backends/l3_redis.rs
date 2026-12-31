@@ -8,7 +8,7 @@
 //! cannot preempt work already running on the thread.
 //!
 //! So every command is offloaded: owned inputs move into
-//! `tokio::task::spawn_blocking` (see [`super::offload`]), and the mutex wait
+//! `tokio::task::spawn_blocking` (see `super::offload`), and the mutex wait
 //! and the round trip happen on Tokio's blocking pool instead. Concurrency
 //! is bounded by a semaphore: at most `max_blocking_ops` commands may occupy
 //! blocking-pool threads for this backend at once, and further callers wait

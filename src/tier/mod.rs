@@ -167,8 +167,7 @@ impl TierRegistry {
     pub fn tier_health(&self, tier: TierId) -> TierHealth {
         self.health[tier.as_usize()]
             .read()
-            .map(|h| h.clone())
-            .unwrap_or_default()
+            .map_or_default(|h| h.clone())
     }
 
     /// Record a failure against a tier; increments the consecutive-failure

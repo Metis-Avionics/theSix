@@ -92,7 +92,7 @@ impl<K: Key> KeyCensus<K> {
     /// A snapshot of the registered keys, in registration order.
     #[must_use]
     pub fn entries(&self) -> Vec<CensusKey<K>> {
-        self.entries.read().map(|e| e.clone()).unwrap_or_default()
+        self.entries.read().map_or_default(|e| e.clone())
     }
 
     /// The count of registered keys.

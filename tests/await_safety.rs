@@ -451,15 +451,10 @@ fn redis_stub(get_delay: Duration) -> RedisStub {
             };
             let mut reader = BufReader::new(read_half);
             let mut writer = stream;
-            loop {
-                match redis_stub_read_command(&mut reader) {
-                    Ok(Some(args)) => {
-                        let reply = redis_stub_execute(&server_store, get_delay, &args);
-                        if writer.write_all(&reply).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Ok(Some(args)) = redis_stub_read_command(&mut reader) {
+                let reply = redis_stub_execute(&server_store, get_delay, &args);
+                if writer.write_all(&reply).is_err() {
+                    break;
                 }
             }
         }

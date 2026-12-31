@@ -3,7 +3,7 @@
 //! sled is an embedded, synchronous, durable key-value store. Its calls are
 //! synchronous and can block on disk I/O, so — like every `BLOCKING_IO`
 //! backend in this crate — each operation runs through
-//! [`super::offload`] on Tokio's blocking pool rather than inline on a
+//! `super::offload` on Tokio's blocking pool rather than inline on a
 //! runtime worker. Cancellation semantics are those of `offload`: a
 //! timeout stops the wait, not work already running. Requires the `sled`
 //! feature.
