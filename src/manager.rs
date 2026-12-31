@@ -540,9 +540,14 @@ where
 
     /// Resolve every commit intent older than `INTENT_RECOVERY_AGE`.
     ///
-    /// Idempotent by construction: a `Write` intent aborts, which is safe to
-    /// repeat, and a `Move` intent is left for an external reconciler, which is
-    /// also safe to repeat because it changes nothing. The two are reported
+    /// Safe to repeat, in two distinct senses. A `Write` intent aborts, so a
+    /// repeat sweep finds nothing and reports nothing: fully idempotent. A
+    /// `Move` intent is left for an external reconciler: the first sweep
+    /// that meets it releases its population claim, marks the entry
+    /// `Failed` and advances its generation (B15), and deliberately
+    /// retains the intent — so a repeat sweep *re-reports* it under
+    /// `needs_reconciliation` while changing no state
+    /// (report-repeatable, state-idempotent). The two are reported
     /// separately, so `recovery_failure_must_be_observable` is satisfied by
     /// construction rather than by a log line nobody reads.
     pub fn recover(&self) -> RecoveryReport {
@@ -594,8 +599,9 @@ where
                 //
                 // Releasing is safe precisely because this does *not* resolve
                 // the move. The entry is marked `Failed` with its generation
-                // advanced and its intent cleared, so nothing points at the
-                // emptied source: reads report a miss and a later write
+                // advanced and its intent deliberately *retained* (the
+                // reconciler's only record that a move was in flight), so
+                // nothing points at the emptied source: reads report a miss and a later write
                 // supersedes whatever the interrupted move left behind. For a
                 // cache entry that is recoverable; a permanently unusable key is
                 // not. The obligation stays visible in `needs_reconciliation`,
