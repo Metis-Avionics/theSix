@@ -91,9 +91,16 @@
 //! ```
 //!
 //! Recovery resolves an outstanding intent by kind: a [`IntentKind::Write`]
-//! aborts, because the value is reproducible; an [`IntentKind::Move`] completes
-//! forward, because aborting it would discard an already-committed value. Both
-//! directions are idempotent.
+//! aborts, because the value is reproducible; an [`IntentKind::Move`] is
+//! handed to an external reconciler, because completing it needs the key
+//! bytes the control plane does not keep and aborting it would discard an
+//! already-committed value. The sweep releases the move's population
+//! claim, marks the entry `Failed` and advances its generation, and
+//! deliberately retains the intent as the reconciler's only record.
+//! Recovery is idempotent in two senses: a write sweep is fully
+//! idempotent (a repeat reports nothing), while a move sweep is
+//! report-repeatable and state-idempotent (a repeat re-reports the
+//! retained intent as needing reconciliation but changes no state).
 //!
 //! # Capability semantics
 //!

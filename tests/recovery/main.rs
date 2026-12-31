@@ -6,7 +6,9 @@
 //! ```
 //!
 //! Two requirements dominate. Recovery must be **idempotent** — running it twice,
-//! or twice concurrently, changes nothing the second time — and it must be
+//! or twice concurrently, changes no state the second time (for a move the
+//! second sweep *re-reports* the retained intent; that is report-repeatable,
+//! state-idempotent, and pinned as such below) — and it must be
 //! **safe to fail**, meaning an unresolvable intent is reported rather than
 //! silently skipped. A sweep that quietly drops work looks exactly like a sweep
 //! that had none.
@@ -910,4 +912,64 @@ async fn a_cancelled_write_does_not_wedge_the_population_path() {
         elapsed < Duration::from_millis(500),
         "population waited {elapsed:?}; it joined the abandoned claim instead of taking it"
     );
+}
+
+/// A repeat sweep over an interrupted move re-reports it without changing
+/// state (audit #19).
+///
+/// This pins the two senses in which recovery is "idempotent". A write
+/// sweep is fully idempotent — the second sweep reports nothing (see
+/// `recovery_is_idempotent`). A move sweep is report-repeatable and
+/// state-idempotent: the intent is deliberately retained, so the second
+/// sweep finds it again and re-reports `needs_reconciliation`, but the
+/// claim was already released by the first sweep, so nothing is released
+/// twice and the generation does not advance again. The docs previously
+/// claimed both directions were simply "idempotent" and that a move
+/// "completes forward"; the code is the contract, and this test is the
+/// pin that keeps the docs honest.
+#[tokio::test]
+async fn a_repeat_move_sweep_re_reports_without_changing_state() {
+    let m = mgr();
+    let ctx = test_ctx();
+    let framed = testkit::framed_key(&ctx, "mv");
+    m.cachelito()
+        .prepare(&framed, None, TierId::L2, IntentKind::Move)
+        .expect("prepare");
+
+    // First sweep: reported, claim released, entry Failed, generation
+    // advanced, intent retained.
+    let first = m.recover_older_than(Duration::from_secs(0));
+    assert_eq!(first.needs_reconciliation, 1);
+    assert_eq!(first.released_for_reconciliation, 1);
+    assert_eq!(first.recovered, 0);
+    assert_eq!(first.failed, 0);
+    let after_first = m.cachelito().peek(&framed).expect("peek");
+    assert_eq!(after_first.state, EntryState::Failed);
+    assert!(after_first.intent.is_some(), "the intent must be retained");
+    assert!(!after_first.population_owner, "the claim must be released");
+
+    // Second sweep: the retained intent is re-found and re-reported, but
+    // no state changes — nothing left to release, generation unchanged.
+    let second = m.recover_older_than(Duration::from_secs(0));
+    assert_eq!(
+        second.needs_reconciliation, 1,
+        "the retained intent must be re-reported, not silently dropped"
+    );
+    assert_eq!(
+        second.released_for_reconciliation, 0,
+        "the claim was already released; a repeat sweep releases nothing"
+    );
+    assert_eq!(second.recovered, 0);
+    assert_eq!(second.failed, 0);
+    let after_second = m.cachelito().peek(&framed).expect("peek");
+    assert_eq!(after_second.state, EntryState::Failed);
+    assert_eq!(
+        after_second.generation, after_first.generation,
+        "a repeat sweep must not advance the generation again"
+    );
+    assert!(
+        after_second.intent.is_some(),
+        "the intent must survive repeat sweeps until the key is next written"
+    );
+    assert!(!after_second.population_owner);
 }

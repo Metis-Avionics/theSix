@@ -70,8 +70,12 @@ recovery_direction_prepare_write = "abort"
 # before it commits, so a crash in that window leaves the value only at the
 # destination, and aborting would point the control plane at an empty source.
 #
-# So the sweep reports the intent as needing an external reconciler and leaves it
-# exactly as it is. `RecoveryReport` counts those separately from `failed`,
+# So the sweep reports the intent as needing an external reconciler and leaves
+# the *intent* exactly as it is -- deliberately retained, as the reconciler's
+# only record. The entry is not left as it is: its population claim is released,
+# its state moves to `Failed` and its generation advances (B15), so the key is
+# writable again while the obligation stays visible. `RecoveryReport` counts
+# those separately from `failed`,
 # because "the sweep could not do this" and "the sweep lacks the information to
 # do this" need different responses from a caller.
 #
@@ -201,6 +205,12 @@ allowed = [
 ]
 
 [continuity.recovery]
+# `idempotent` and `repeatable` hold in two senses, one per intent kind
+# (audit #19): a Write sweep is fully idempotent (a repeat finds and reports
+# nothing); a Move sweep is report-repeatable and state-idempotent (a repeat
+# re-reports the deliberately retained intent under `needs_reconciliation`
+# but releases nothing twice and advances no generation). Pinned by
+# tests/recovery: a_repeat_move_sweep_re_reports_without_changing_state.
 idempotent = true
 repeatable = true
 partial_recovery_safe = true
