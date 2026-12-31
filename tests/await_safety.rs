@@ -357,8 +357,9 @@ fn the_crates_own_source_carries_no_unsafe_and_no_blocking_calls() {
             "std::thread::sleep",
             "engineering.hidden_blocking",
             "a sleep on a runtime worker stalls the whole reactor; blocking work belongs \
-             in `spawn_blocking`, which this crate does not call because it performs \
-             no blocking I/O",
+             in `spawn_blocking`, which is where the backends under `src/tier/backends/` \
+             run it (through `offload`). This scan covers the top-level library source, \
+             where no blocking call belongs at all",
         ),
         (
             "blocking_recv(",
@@ -406,5 +407,299 @@ fn the_crates_own_source_carries_no_unsafe_and_no_blocking_calls() {
         offenders.is_empty(),
         "the library's own source breaks a clause it declares:\n{}",
         offenders.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Redis offload (issue #18)
+//
+// The Redis backend's client is synchronous: before the fix, its commands ran
+// inline in the tier's async methods, on the caller's runtime worker, behind
+// a std mutex. These tests stand up a stub RESP server on a loopback socket —
+// no live Redis needed, and nothing skips — whose GET replies are delayed by
+// a fixed amount, so a command's occupation of a thread is directly
+// observable from the outside.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "redis")]
+use std::io::{BufRead, BufReader, Read, Write};
+
+/// A one-connection-at-a-time stub Redis server speaking just enough RESP for
+/// the backend's command set. `GET` replies are delayed by `get_delay`
+/// before being written, which is the stall the offload has to hide from the
+/// runtime workers.
+#[cfg(feature = "redis")]
+struct RedisStub {
+    url: String,
+    store: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>>,
+}
+
+#[cfg(feature = "redis")]
+fn redis_stub(get_delay: Duration) -> RedisStub {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("stub listener binds");
+    let port = listener
+        .local_addr()
+        .expect("stub listener has an address")
+        .port();
+    let store = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let server_store = Arc::clone(&store);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let Ok(read_half) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(read_half);
+            let mut writer = stream;
+            while let Ok(Some(args)) = redis_stub_read_command(&mut reader) {
+                let reply = redis_stub_execute(&server_store, get_delay, &args);
+                if writer.write_all(&reply).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    RedisStub {
+        url: format!("redis://127.0.0.1:{port}/"),
+        store,
+    }
+}
+
+/// Reads one RESP array (`*N` followed by `N` bulk strings) from `reader`.
+/// Returns `Ok(None)` on a clean disconnect.
+#[cfg(feature = "redis")]
+fn redis_stub_read_command(
+    reader: &mut BufReader<std::net::TcpStream>,
+) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let Some(count) = line
+        .trim_end()
+        .strip_prefix('*')
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some(len) = header
+            .trim_end()
+            .strip_prefix('$')
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut buf = vec![0u8; len + 2];
+        reader.read_exact(&mut buf)?;
+        buf.truncate(len);
+        args.push(buf);
+    }
+    Ok(Some(args))
+}
+
+#[cfg(feature = "redis")]
+fn redis_stub_execute(
+    store: &Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>>,
+    get_delay: Duration,
+    args: &[Vec<u8>],
+) -> Vec<u8> {
+    if args.is_empty() {
+        return b"+OK\r\n".to_vec();
+    }
+    match args[0].to_ascii_uppercase().as_slice() {
+        b"PING" => b"+PONG\r\n".to_vec(),
+        b"GET" => {
+            // The stall. It happens on the stub's thread, so the only way it
+            // can hurt the test's runtime is if the backend runs the command
+            // on a runtime worker and waits for this reply there.
+            std::thread::sleep(get_delay);
+            match store.lock().expect("stub store").get(&args[1]) {
+                Some(value) => {
+                    let mut out = format!("${}\r\n", value.len()).into_bytes();
+                    out.extend_from_slice(value);
+                    out.extend_from_slice(b"\r\n");
+                    out
+                }
+                None => b"$-1\r\n".to_vec(),
+            }
+        }
+        b"SET" => {
+            store
+                .lock()
+                .expect("stub store")
+                .insert(args[1].clone(), args[2].clone());
+            b"+OK\r\n".to_vec()
+        }
+        b"SETEX" => {
+            store
+                .lock()
+                .expect("stub store")
+                .insert(args[1].clone(), args[3].clone());
+            b"+OK\r\n".to_vec()
+        }
+        b"DEL" => {
+            if store.lock().expect("stub store").remove(&args[1]).is_some() {
+                b":1\r\n".to_vec()
+            } else {
+                b":0\r\n".to_vec()
+            }
+        }
+        b"EXISTS" => {
+            if store.lock().expect("stub store").contains_key(&args[1]) {
+                b":1\r\n".to_vec()
+            } else {
+                b":0\r\n".to_vec()
+            }
+        }
+        _ => b"+OK\r\n".to_vec(),
+    }
+}
+
+/// The proving test for `concurrency.blocking_runtime_thread` (issue #18).
+///
+/// A single-threaded runtime is the sharpest possible stage: if the Redis
+/// GET ran inline, it would occupy the only worker for the stub's whole
+/// 400 ms delay and the ticker task could not run at all. With the command
+/// offloaded to the blocking pool, the ticker keeps stepping for the entire
+/// round trip. The elapsed-time assertion keeps the test non-vacuous: the
+/// stub's delay really happened, so the ticker really did run *during* a
+/// blocking command, not after an instant one.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "current_thread")]
+async fn redis_commands_do_not_run_on_runtime_workers() {
+    testkit::proves!("concurrency.blocking_runtime_thread");
+
+    let stub = redis_stub(Duration::from_millis(400));
+    stub.store
+        .lock()
+        .expect("stub store")
+        .insert(b"offload-key".to_vec(), b"offload-value".to_vec());
+    let backend =
+        thesix::L3RedisBackend::<Vec<u8>>::connect(&stub.url).expect("backend connects to stub");
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_in_get = Arc::clone(&done);
+    let get = async move {
+        let result = backend.get(&KeyRef(b"offload-key".as_slice())).await;
+        done_in_get.store(true, std::sync::atomic::Ordering::SeqCst);
+        result
+    };
+    let ticker = async {
+        let mut ticks = 0u32;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            ticks += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ticks
+    };
+
+    let started = std::time::Instant::now();
+    let (got, ticks) = tokio::join!(get, ticker);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the stub's 400ms delay did not happen ({elapsed:?}); the ticker's \
+         progress would prove nothing about an instant command"
+    );
+    assert_eq!(
+        got.expect("get succeeds"),
+        Some(b"offload-value".to_vec()),
+        "the offloaded command must still return the stored value"
+    );
+    assert!(
+        ticks >= 10,
+        "only {ticks} ticker steps ran during a 400ms redis GET: the command \
+         still occupies the runtime worker instead of the blocking pool"
+    );
+}
+
+/// Cancellation semantics (issue #18): a timeout stops the *wait*, not the
+/// work. The timed-out GET keeps running on the blocking pool and keeps the
+/// connection; the next command can only complete after it finishes, and the
+/// tier is left in a consistent state afterwards. An implementation that
+/// claimed the timeout aborted the command would let the SET through
+/// immediately — and would be lying about the connection's state.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "current_thread")]
+async fn redis_timeout_stops_the_wait_not_the_work() {
+    let stub = redis_stub(Duration::from_millis(600));
+    stub.store
+        .lock()
+        .expect("stub store")
+        .insert(b"slow-key".to_vec(), b"slow-value".to_vec());
+    let backend =
+        thesix::L3RedisBackend::<Vec<u8>>::connect(&stub.url).expect("backend connects to stub");
+    let key = KeyRef(b"slow-key".as_slice());
+
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), backend.get(&key)).await;
+    assert!(
+        timed_out.is_err(),
+        "the wait must time out while the command is still running"
+    );
+
+    let started = std::time::Instant::now();
+    backend
+        .set(&key, b"after".to_vec(), None)
+        .await
+        .expect("set succeeds once the in-flight command releases the connection");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(300),
+        "set completed in {waited:?}: the timed-out GET must have been \
+         abandoned mid-flight rather than run to completion"
+    );
+
+    assert_eq!(
+        backend.get(&key).await.expect("get succeeds"),
+        Some(b"after".to_vec()),
+        "the tier must be consistent after a timed-out command"
+    );
+}
+
+/// Bounded blocking execution (issue #18): with a configured limit of 2, no
+/// more than 2 commands ever occupy blocking-pool threads for the backend at
+/// once, however many callers pile up. The backend's own in-flight counter is
+/// the witness; without the semaphore it would read 6.
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn redis_blocking_concurrency_is_bounded_by_the_configured_limit() {
+    let stub = redis_stub(Duration::from_millis(200));
+    stub.store
+        .lock()
+        .expect("stub store")
+        .insert(b"bounded-key".to_vec(), b"bounded-value".to_vec());
+    let backend = Arc::new(
+        thesix::L3RedisBackend::<Vec<u8>>::connect_with_blocking_limit(&stub.url, 2)
+            .expect("backend connects to stub"),
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let backend = Arc::clone(&backend);
+        handles.push(tokio::spawn(async move {
+            backend.get(&KeyRef(b"bounded-key".as_slice())).await
+        }));
+    }
+    for handle in handles {
+        assert_eq!(
+            handle.await.expect("task completes").expect("get succeeds"),
+            Some(b"bounded-value".to_vec())
+        );
+    }
+
+    assert!(
+        backend.blocking_peak_in_flight() <= 2,
+        "peak blocking occupancy {} exceeded the configured limit of 2",
+        backend.blocking_peak_in_flight()
+    );
+    assert_eq!(
+        backend.blocking_in_flight(),
+        0,
+        "all blocking work must have drained by the time the calls returned"
     );
 }

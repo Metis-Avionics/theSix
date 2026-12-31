@@ -14,11 +14,19 @@
 //!
 //! # Storage scope
 //!
+//! Every store operation is synchronous, so each one runs through
+//! `super::offload` on Tokio's blocking pool rather than inline on a
+//! runtime worker (the backend declares `BLOCKING_IO` for exactly this
+//! reason). Cancellation semantics are those of `offload`: a timeout stops
+//! the wait, not work already running.
+//!
 //! Built on an in-process `oxigraph::store::Store`. That is deliberate and is
 //! the reason `default-features = false` matters: oxigraph's default feature is
 //! `rocksdb`, which would pull a C++ toolchain into a stock-Rust build for a
 //! backend nobody has asked to make durable yet. `L4SledBackend` is the
 //! persistent local rung; this one is an RDF projection source.
+
+use std::sync::Arc;
 
 use oxigraph::model::{GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term};
 use oxigraph::store::Store;
@@ -27,6 +35,7 @@ use crate::error::CacheError;
 use crate::key::KeyRef;
 use crate::tier::TierId;
 use crate::tier::backends::ByteValue;
+use crate::tier::backends::offload;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
 /// Namespace for entry subjects. Changing it would orphan every existing entry,
@@ -71,7 +80,7 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, CacheError> {
 
 /// An L5 tier backed by an in-process RDF store.
 pub struct L5OxigraphBackend<V> {
-    store: Store,
+    store: Arc<Store>,
     _marker: std::marker::PhantomData<V>,
 }
 
@@ -90,7 +99,7 @@ impl<V: ByteValue> L5OxigraphBackend<V> {
     /// failure at construction time.
     pub fn new() -> Result<Self, CacheError> {
         Ok(Self {
-            store: Store::new().map_err(map_store_error)?,
+            store: Arc::new(Store::new().map_err(map_store_error)?),
             _marker: std::marker::PhantomData,
         })
     }
@@ -112,13 +121,10 @@ impl<V: ByteValue> L5OxigraphBackend<V> {
         NamedNode::new(VALUE_PRED).map_err(map_store_error)
     }
 
-    fn find_value(&self, key: &KeyRef<'_>) -> Result<Option<Vec<u8>>, CacheError> {
+    fn find_value(store: &Store, key: &KeyRef<'_>) -> Result<Option<Vec<u8>>, CacheError> {
         let subject = Self::subject_for(key)?;
         let pattern_subject: NamedOrBlankNode = subject.clone().into();
-        for found in self
-            .store
-            .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
-        {
+        for found in store.quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None) {
             let q = found.map_err(map_store_error)?;
             if let NamedOrBlankNode::NamedNode(node) = &q.subject
                 && node.as_str() == subject.as_str()
@@ -165,14 +171,17 @@ impl<V: ByteValue> CacheTier<V> for L5OxigraphBackend<V> {
     }
 
     async fn get(&self, key: &KeyRef<'_>) -> Result<Option<V>, CacheError> {
-        match self.find_value(key)? {
+        let store = Arc::clone(&self.store);
+        let key = key.0.to_vec();
+        offload(move || match Self::find_value(&store, &KeyRef(&key))? {
             Some(encoded) => {
                 let text =
                     std::str::from_utf8(&encoded).map_err(|_| CacheError::SerializationFailed)?;
                 V::decode_bytes(&hex_decode(text)?).map(Some)
             }
             None => Ok(None),
-        }
+        })
+        .await
     }
 
     async fn set(
@@ -182,46 +191,55 @@ impl<V: ByteValue> CacheTier<V> for L5OxigraphBackend<V> {
         _ttl: Option<std::time::Duration>,
     ) -> Result<(), CacheError> {
         let bytes = value.encode_bytes()?;
-        let subject = Self::subject_for(key)?;
-        let predicate = Self::value_predicate()?;
-        let object = Literal::new_simple_literal(hex_encode(&bytes));
+        let store = Arc::clone(&self.store);
+        let key = key.0.to_vec();
+        offload(move || {
+            let subject = Self::subject_for(&KeyRef(&key))?;
+            let predicate = Self::value_predicate()?;
+            let object = Literal::new_simple_literal(hex_encode(&bytes));
 
-        // Store takes borrowed refs, so the parts are bound first and the quad
-        // is assembled from them. Replace-then-insert: re-setting a key must not
-        // accumulate quads for the same subject.
-        let quad = QuadRef::new(
-            subject.as_ref(),
-            predicate.as_ref(),
-            object.as_ref(),
-            GraphNameRef::DefaultGraph,
-        );
-        self.store.remove(quad).map_err(map_store_error)?;
-        self.store.insert(quad).map_err(map_store_error)?;
-        Ok(())
+            // Store takes borrowed refs, so the parts are bound first and the quad
+            // is assembled from them. Replace-then-insert: re-setting a key must not
+            // accumulate quads for the same subject.
+            let quad = QuadRef::new(
+                subject.as_ref(),
+                predicate.as_ref(),
+                object.as_ref(),
+                GraphNameRef::DefaultGraph,
+            );
+            store.remove(quad).map_err(map_store_error)?;
+            store.insert(quad).map_err(map_store_error)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError> {
-        let subject = Self::subject_for(key)?;
-        let pattern_subject: NamedOrBlankNode = subject.into();
-        // The iterator itself is infallible; individual items may not be. A quad
-        // that cannot be read back cannot be removed either, so surface it
-        // rather than silently skipping and leaving the entry behind.
-        let mut to_remove: Vec<Quad> = Vec::new();
-        for found in self
-            .store
-            .quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None)
-        {
-            to_remove.push(found.map_err(map_store_error)?);
-        }
-        for q in &to_remove {
-            // `remove` borrows: `From<&Quad> for QuadRef` is the conversion.
-            self.store.remove(q).map_err(map_store_error)?;
-        }
-        Ok(())
+        let store = Arc::clone(&self.store);
+        let key = key.0.to_vec();
+        offload(move || {
+            let subject = Self::subject_for(&KeyRef(&key))?;
+            let pattern_subject: NamedOrBlankNode = subject.into();
+            // The iterator itself is infallible; individual items may not be. A quad
+            // that cannot be read back cannot be removed either, so surface it
+            // rather than silently skipping and leaving the entry behind.
+            let mut to_remove: Vec<Quad> = Vec::new();
+            for found in store.quads_for_pattern(Some(pattern_subject.as_ref()), None, None, None) {
+                to_remove.push(found.map_err(map_store_error)?);
+            }
+            for q in &to_remove {
+                // `remove` borrows: `From<&Quad> for QuadRef` is the conversion.
+                store.remove(q).map_err(map_store_error)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError> {
-        Ok(self.find_value(key)?.is_some())
+        let store = Arc::clone(&self.store);
+        let key = key.0.to_vec();
+        offload(move || Ok(Self::find_value(&store, &KeyRef(&key))?.is_some())).await
     }
 
     fn health(&self) -> TierHealth {

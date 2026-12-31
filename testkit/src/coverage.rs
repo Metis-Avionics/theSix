@@ -771,6 +771,10 @@ pub const INVARIANT_PROOFS: &[(&str, &str)] = &[
         "tests/contract/invariant.rs::every_semantic_section_is_marked_required",
     ),
     (
+        "concurrency.blocking_runtime_thread",
+        "tests/await_safety.rs::redis_commands_do_not_run_on_runtime_workers",
+    ),
+    (
         "concurrency.cancel_safe",
         "tests/recovery/main.rs::a_cancelled_set_releases_its_commit_intent",
     ),

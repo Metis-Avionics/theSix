@@ -1077,29 +1077,18 @@ aggregates_into = "verify"
 # ---------------------------------------------------------------------------
 # Invariants with no proving test.
 #
-# The other 89 declared invariants are bound to a proving test by
+# Every declared invariant is currently bound to a proving test by
 # `testkit::coverage::INVARIANT_PROOFS`, and `tests/contract/invariant.rs` fails
-# if any declared invariant is missing from both that registry and this list. So
-# adding an invariant is no longer free: it needs a test or a waiver, and a
+# if any declared invariant is missing from both that registry and a waiver
+# here. So adding an invariant is not free: it needs a test or a waiver, and a
 # waiver is a visible sentence naming what is unverified and why.
 #
-# These six are the honest remainder of that audit. They are not "known failures"
-# — the behaviour may well hold. They are clauses the test suite does not
-# currently exercise, listed so the next reader inherits the gap instead of
-# re-deriving it.
+# The last waiver stood for `concurrency.blocking_runtime_thread`. It was
+# closed by the blocking-offload work (issue #18): the in-tree `BLOCKING_IO`
+# backends now run their synchronous work on Tokio's blocking pool through
+# `src/tier/backends::offload`, and
+# `tests/await_safety.rs::redis_commands_do_not_run_on_runtime_workers` proves
+# a blocking command does not occupy a runtime worker. If a clause ever
+# becomes unverifiable again, it goes here as a waiver with its reason — not
+# back into prose.
 # ---------------------------------------------------------------------------
-
-[[verification.invariant_waiver]]
-invariant = "concurrency.blocking_runtime_thread"
-reason = """
-no test asserts that a blocking backend call is offloaded rather than run on a runtime worker. The tiers are all in-process stubs, so there is no blocking call to catch.
-
-Re-examined rather than closed, because the gap is not only a missing test. There is no offload mechanism to test: `spawn_blocking` appears nowhere in `src/`, and the contract contains no clause requiring one. The obligation exists only as prose in the `CacheTier` doc comment, which puts it on backend implementors, and third-party tiers are user code this crate cannot instrument. So `blocking_runtime_thread = false` currently asserts a property of configured backends that the crate neither enforces nor can observe.
-
-What *is* proven, and is the part the crate owns, is recorded separately: `concurrency.blocking_runtime_thread` is not claimed as proven, but `blocking_calls_stay_inside_the_tier_that_made_them` demonstrates that a deliberately blocking tier does not block the control plane or other keys.
-
-Closing this honestly needs a decision, not a test:
-* narrow the clause to what the crate guarantees ("the crate introduces no blocking call on any code path"), prove it by source scan plus the control-plane responsiveness test, and leave offloading to `BLOCKING_IO` as a backend declaration; or
-* add a real offload path and a blocking in-tree backend, then prove the backend's blocking work reaches `spawn_blocking`.
-"""
-

@@ -1,7 +1,12 @@
 //! L4 persistent tier backed by sled (host-local, durable).
 //!
-//! sled is an embedded, synchronous, durable key-value store, which fits the
-//! synchronous `CacheTier` trait directly. Requires the `sled` feature.
+//! sled is an embedded, synchronous, durable key-value store. Its calls are
+//! synchronous and can block on disk I/O, so — like every `BLOCKING_IO`
+//! backend in this crate — each operation runs through
+//! `super::offload` on Tokio's blocking pool rather than inline on a
+//! runtime worker. Cancellation semantics are those of `offload`: a
+//! timeout stops the wait, not work already running. Requires the `sled`
+//! feature.
 //!
 //! # Record framing
 //!
@@ -20,6 +25,7 @@
 //! whether a record is valid — which they did before, when a short record was
 //! "present" to `contains` and "undecodable" to `get`.
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +33,7 @@ use crate::error::CacheError;
 use crate::key::KeyRef;
 use crate::tier::TierId;
 use crate::tier::backends::ByteValue;
+use crate::tier::backends::offload;
 use crate::tier::tier_trait::{BackendKind, CacheTier, TierHealth};
 
 const NO_EXPIRY: u64 = 0;
@@ -38,7 +45,7 @@ const DIGEST_LEN: usize = 16;
 
 pub struct L4SledBackend<V> {
     tree: sled::Tree,
-    health: Mutex<TierHealth>,
+    health: Arc<Mutex<TierHealth>>,
     _marker: std::marker::PhantomData<V>,
 }
 
@@ -63,34 +70,39 @@ impl<V: ByteValue> L4SledBackend<V> {
             .map_err(|_| CacheError::ConfigurationError)?;
         Ok(L4SledBackend {
             tree,
-            health: Mutex::new(TierHealth::default()),
+            health: Arc::new(Mutex::new(TierHealth::default())),
             _marker: std::marker::PhantomData,
         })
     }
 
-    fn succeed(&self) {
-        if let Ok(mut h) = self.health.lock() {
+    fn succeed_in(health: &Mutex<TierHealth>) {
+        if let Ok(mut h) = health.lock() {
             h.consecutive_failures = 0;
             h.health_score = 1.0;
         }
     }
 
-    /// Fold a sled `Option<IVec>` mutation result into our error type.
-    fn finish_mutation(&self, result: &sled::Result<Option<sled::IVec>>) -> Result<(), CacheError> {
-        if result.is_ok() {
-            self.succeed();
-            Ok(())
-        } else {
-            self.fail();
-            Err(CacheError::TierUnavailable)
-        }
-    }
-
-    fn fail(&self) {
-        if let Ok(mut h) = self.health.lock() {
+    fn fail_in(health: &Mutex<TierHealth>) {
+        if let Ok(mut h) = health.lock() {
             h.consecutive_failures += 1;
             h.last_failure_timestamp = Some(SystemTime::now());
             h.health_score = (h.health_score - 0.1).max(0.0);
+        }
+    }
+
+    /// Fold a sled `Option<IVec>` mutation result into our error type,
+    /// updating health. Runs inside the offloaded closure, where the health
+    /// state is reached through the shared handle rather than `&self`.
+    fn finish_mutation_in(
+        health: &Mutex<TierHealth>,
+        result: &sled::Result<Option<sled::IVec>>,
+    ) -> Result<(), CacheError> {
+        if result.is_ok() {
+            Self::succeed_in(health);
+            Ok(())
+        } else {
+            Self::fail_in(health);
+            Err(CacheError::TierUnavailable)
         }
     }
 
@@ -155,34 +167,40 @@ impl<V: ByteValue> CacheTier<V> for L4SledBackend<V> {
     }
 
     async fn get(&self, key: &KeyRef<'_>) -> Result<Option<V>, CacheError> {
-        match self.tree.get(key.0) {
-            Ok(Some(raw)) => match Self::decode_record(&raw) {
-                // Lazy expiry: the record is gone as far as any reader is
-                // concerned. The delete is best-effort; a failure surfaces on the
-                // next access, so it is safe to drop here.
+        let tree = self.tree.clone();
+        let health = Arc::clone(&self.health);
+        let key = key.0.to_vec();
+        offload(move || {
+            match tree.get(&key) {
+                Ok(Some(raw)) => match Self::decode_record(&raw) {
+                    // Lazy expiry: the record is gone as far as any reader is
+                    // concerned. The delete is best-effort; a failure surfaces on
+                    // the next access, so it is safe to drop here.
+                    Ok(None) => {
+                        let _ = tree.remove(&key);
+                        Self::succeed_in(&health);
+                        Ok(None)
+                    }
+                    Ok(Some((_, v))) => {
+                        Self::succeed_in(&health);
+                        Ok(Some(v))
+                    }
+                    Err(e) => {
+                        Self::fail_in(&health);
+                        Err(e)
+                    }
+                },
                 Ok(None) => {
-                    let _ = self.tree.remove(key.0);
-                    self.succeed();
+                    Self::succeed_in(&health);
                     Ok(None)
                 }
-                Ok(Some((_, v))) => {
-                    self.succeed();
-                    Ok(Some(v))
+                Err(_) => {
+                    Self::fail_in(&health);
+                    Err(CacheError::TierUnavailable)
                 }
-                Err(e) => {
-                    self.fail();
-                    Err(e)
-                }
-            },
-            Ok(None) => {
-                self.succeed();
-                Ok(None)
             }
-            Err(_) => {
-                self.fail();
-                Err(CacheError::TierUnavailable)
-            }
-        }
+        })
+        .await
     }
 
     async fn set(
@@ -203,31 +221,43 @@ impl<V: ByteValue> CacheTier<V> for L4SledBackend<V> {
                 .to_le_bytes(),
         );
         record.extend_from_slice(&payload);
-        self.finish_mutation(&self.tree.insert(key.0, record))
+        let tree = self.tree.clone();
+        let health = Arc::clone(&self.health);
+        let key = key.0.to_vec();
+        offload(move || Self::finish_mutation_in(&health, &tree.insert(key, record))).await
     }
 
     async fn remove(&self, key: &KeyRef<'_>) -> Result<(), CacheError> {
-        self.finish_mutation(&self.tree.remove(key.0))
+        let tree = self.tree.clone();
+        let health = Arc::clone(&self.health);
+        let key = key.0.to_vec();
+        offload(move || Self::finish_mutation_in(&health, &tree.remove(key))).await
     }
 
     async fn contains(&self, key: &KeyRef<'_>) -> Result<bool, CacheError> {
-        match self.tree.get(key.0) {
-            Ok(Some(raw)) => {
-                // The same decoder `get` uses, so a malformed or corrupt record
-                // cannot be "present" here and "undecodable" there.
-                let present = Self::decode_record(&raw)?.is_some();
-                self.succeed();
-                Ok(present)
+        let tree = self.tree.clone();
+        let health = Arc::clone(&self.health);
+        let key = key.0.to_vec();
+        offload(move || {
+            match tree.get(&key) {
+                Ok(Some(raw)) => {
+                    // The same decoder `get` uses, so a malformed or corrupt record
+                    // cannot be "present" here and "undecodable" there.
+                    let present = Self::decode_record(&raw)?.is_some();
+                    Self::succeed_in(&health);
+                    Ok(present)
+                }
+                Ok(None) => {
+                    Self::succeed_in(&health);
+                    Ok(false)
+                }
+                Err(_) => {
+                    Self::fail_in(&health);
+                    Err(CacheError::TierUnavailable)
+                }
             }
-            Ok(None) => {
-                self.succeed();
-                Ok(false)
-            }
-            Err(_) => {
-                self.fail();
-                Err(CacheError::TierUnavailable)
-            }
-        }
+        })
+        .await
     }
 
     fn health(&self) -> TierHealth {
@@ -255,10 +285,16 @@ impl<V: ByteValue> L4SledBackend<V> {
     /// `insert`, so a short record can only come from damage outside the crate —
     /// which is exactly what a negative test needs to model.
     pub async fn truncate_record_for_test(&self, key: &[u8], len: usize) -> bool {
-        match self.tree.get(key) {
-            Ok(Some(raw)) if raw.len() > len => self.tree.insert(key, &raw[..len]).is_ok(),
-            _ => false,
-        }
+        let tree = self.tree.clone();
+        let key = key.to_vec();
+        offload(move || {
+            Ok(match tree.get(&key) {
+                Ok(Some(raw)) if raw.len() > len => tree.insert(&key, &raw[..len]).is_ok(),
+                _ => false,
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Flip one byte inside a stored payload, leaving the frame intact.
@@ -266,15 +302,21 @@ impl<V: ByteValue> L4SledBackend<V> {
     /// The adversarial case for the integrity digest: the record still parses,
     /// and only the digest can tell that the value is not what was written.
     pub async fn corrupt_payload_for_test(&self, key: &[u8], offset: usize) -> bool {
-        match self.tree.get(key) {
-            Ok(Some(raw)) if raw.len() > PREFIX_LEN + offset => {
-                let mut damaged = raw.to_vec();
-                let idx = PREFIX_LEN + offset;
-                damaged[idx] ^= 0xFF;
-                self.tree.insert(key, damaged).is_ok()
-            }
-            _ => false,
-        }
+        let tree = self.tree.clone();
+        let key = key.to_vec();
+        offload(move || {
+            Ok(match tree.get(&key) {
+                Ok(Some(raw)) if raw.len() > PREFIX_LEN + offset => {
+                    let mut damaged = raw.to_vec();
+                    let idx = PREFIX_LEN + offset;
+                    damaged[idx] ^= 0xFF;
+                    tree.insert(&key, damaged).is_ok()
+                }
+                _ => false,
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Flush pending writes to disk.
@@ -282,6 +324,11 @@ impl<V: ByteValue> L4SledBackend<V> {
     /// Test-only, and the reason `DurabilityClass::Verified` is a separate step
     /// from `Delegated`: a restart test has to say when it forced the flush.
     pub async fn flush_for_test(&self) {
-        let _ = self.tree.flush();
+        let tree = self.tree.clone();
+        let _ = offload(move || {
+            let _ = tree.flush();
+            Ok(())
+        })
+        .await;
     }
 }
