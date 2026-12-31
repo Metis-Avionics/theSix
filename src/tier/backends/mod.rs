@@ -12,6 +12,35 @@
 
 use crate::error::CacheError;
 
+/// Runs a synchronous backend operation on Tokio's blocking pool.
+///
+/// Backends whose storage engine is synchronous — a `redis` round trip, a
+/// `sled` call, an `oxigraph` store operation — declare
+/// [`CapabilityFlags::BLOCKING_IO`](crate::capability::CapabilityFlags::BLOCKING_IO):
+/// the work blocks whatever thread performs it. Performed inline in an
+/// `async fn`, it blocks a runtime worker for the duration — for a network
+/// backend, potentially for as long as the server takes to answer — and no
+/// caller-side timeout can preempt work already running on a worker.
+/// `spawn_blocking` moves the call to the blocking pool, whose threads exist
+/// to be blocked on; runtime workers stay free, and a caller's timeout can
+/// fire while the work runs.
+///
+/// Cancellation semantics, stated plainly: dropping the future this returns
+/// (or a timeout expiring around it) stops the *wait*, not the work. A
+/// closure that has already started runs to completion on the blocking pool
+/// and its result is discarded. Nothing here claims a timeout aborts
+/// blocking work that is already running.
+#[cfg(any(feature = "redis", feature = "sled", feature = "oxigraph"))]
+pub(crate) async fn offload<T, F>(op: F) -> Result<T, CacheError>
+where
+    F: FnOnce() -> Result<T, CacheError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|_| CacheError::TierUnavailable)?
+}
+
 #[cfg(feature = "redis")]
 pub mod l3_redis;
 #[cfg(feature = "sled")]
